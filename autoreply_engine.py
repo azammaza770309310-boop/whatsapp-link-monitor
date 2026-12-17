@@ -12,19 +12,21 @@ AutoReplyEngine v1.0 — حسابات الرد التلقائي (الرد الأ
 
 المعمارية:
 - حسابات مخصصة role='autoreply' (تُضاف من «🔐 تسجيل الدخول» → الزر
-  الثالث «💬 حساب رد تلقائي») ترسل التحية الأولى لصاحب الطلب المكتشف
+  الثالث «💬 حساب رد تلقائي») ترسل الرد الأول لصاحب الطلب المكتشف
   فور نشر تنبيه الطلب في قناة الطلبات — السرعة هي كامل الفكرة.
-- بعد التحية يتولى الفريق البشري المحادثة من نفس الحساب يدويًا.
-- توزيع round-robin بين حسابات الرد المتاحة (كلها ضمن حدود تيليجرام).
+- كل حساب رد متاح يرسل للعميل بالتوازي، بنص مختلف عن بقية الحسابات
+  ومناسب لموضوع الطلب. بعدها يتولى الفريق البشري المحادثة يدويًا.
+- منع التكرار يكون لكل (طلب، حساب) ولكل (عميل، حساب) حتى لا تتسابق
+  المهام أو يتكرر الإرسال من الحساب نفسه.
 
 حدود الأمان (منع السبام — التزام صريح بحدود تيليجرام):
 - سقف يومي/حساب: AUTOREPLY_DAILY_CAP (افتراضي 25 رسالة/يوم)
 - فاصل أدنى بين إرسالين لنفس الحساب: AUTOREPLY_MIN_INTERVAL_S
   (افتراضي 240ث + عشوائية 0-60ث)
-- تبريد لكل عميل: AUTOREPLY_CONTACT_COOLDOWN_H (افتراضي 24 ساعة) —
-  لا تُرسل تحية ثانية لنفس العميل خلالها أبدًا.
-- FloodWaitError: نحترم المدة التي يطلبها تيليجرام نفسه (الحساب ينتظرها
-  كاملة) ويُجرَّب الحساب التالي المتاح فقط.
+- تبريد لكل عميل/حساب: AUTOREPLY_CONTACT_COOLDOWN_H (افتراضي 24 ساعة) —
+  لا يعيد الحساب نفسه الرد للعميل خلالها، ولا يحجب بقية الحسابات.
+- FloodWaitError: نحترم المدة التي يطلبها تيليجرام نفسه؛ يتوقف الحساب
+  المعني كامل المدة بينما تستمر بقية حسابات الرد المتاحة بشكل مستقل.
 - لا يوجد هنا أي منطق «التفاف على حظر» أو تبديل حساب بسبب حظر —
   الحسابات تعمل كلها ضمن الحدود، والحظر الأصلي مسؤولية المُشغّل.
 - نص التحية تحية صادقة بلا ادعاءات — بلا نقاط/فواصل (نمط المُشغّل)
@@ -39,6 +41,7 @@ import html as _htmlmod
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
@@ -61,7 +64,7 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 class AutoReplyEngine:
-    """محرك الرد الأولي — تحية سريعة واحدة لكل عميل من حسابات مخصصة.
+    """محرك الرد الأولي — رد سريع من كل حساب رد متاح.
 
     كل الطرق غير قاتلة: أي فشل يُسجل ويُتخطى (التنبيه الأصلي في قناة
     الطلبات وزر 🔴 التواصل اليدوي يبقيان المسار الاحتياطي الدائم).
@@ -83,9 +86,19 @@ class AutoReplyEngine:
         # phone → آخر إرسال ناجح (للحالة)
         self._last_send: Dict[str, datetime] = {}
         # --- تبريد العملاء ---
-        # sender_id → وقت آخر تحية (bounded — يُقلَّم)
-        self._contacted: Dict[int, datetime] = {}
-        # round-robin
+        # (sender_id, phone) → وقت آخر رد ناجح من هذا الحساب للعميل.
+        # فصل المفتاح لكل حساب هو ما يسمح لكل حسابات الرد بمخاطبة العميل
+        # بردود مختلفة بدل أن يحجب أول إرسال جميع الحسابات الأخرى.
+        self._contacted: Dict[tuple, datetime] = {}
+        # منع سباق الطلبات/الحسابات. العلامات تُثبت بلا await ثم تُزال
+        # في finally؛ لذلك لا يستطيع طلبان حجز الحساب نفسه معًا.
+        self._request_inflight = set()
+        self._request_done: Dict[tuple, float] = {}
+        self._account_inflight = set()
+        self._contact_inflight = set()
+        # تدوير صياغات الردود مستقل عن اختيار الحسابات القديم.
+        self._reply_rr = 0
+        # round-robin القديم (محفوظ للتوافق مع الاستدعاءات الداخلية)
         self._rr = 0
         # [AUTOREPLY-READY v4.5.16] آخر تذكير للمُشغّل بغياب الحسابات
         self._noacc_last_remind: Optional[datetime] = None
@@ -105,56 +118,147 @@ class AutoReplyEngine:
         }
 
     # ------------------------------------------------------------------
-    # ردود التحية — لهجة خليجية بلا علامات ترقيم (نمط المُشغّل).
-    # كل رد: تحية + إشارة لطلب العميل + طلب التفاصيل — وهذا حرفيًا ما
-    # يكتبه عضو الفريق كأول رد. الملف كله «الرد الأول فقط».
+    # ردود أولية خليجية بلا AI: كل موضوع له صياغات متعددة، وتُركَّب منها
+    # قائمة كبيرة. في الطلب الواحد تأخذ الحسابات نصوصًا متتالية مختلفة،
+    # وفي الطلبات التالية يدور الاختيار حتى لا تثبت صياغة حساب واحد.
     # ------------------------------------------------------------------
 
-    _GREET_GENERIC = [
-        "السلام عليكم ورحمة الله حياك الله شفنا طلبك ونقدر نساعدك فيه ابشر اكتب لنا وش تحتاج بالضبط",
-        "السلام عليكم هلا والله شفنا طلبك ونتقدر نخدمك ابشر بما تحتاجه بالتفصيل",
-        "وعليكم السلام حياك الله نقدر نساعدك باللي تحتاجه ابشر اكتب التفاصيل",
-        "السلام عليكم حياك الله وصلنا طلبك نقدر نسويه لك باحتراف ابشر وش المووضوع",
-    ]
-    _GREET_BY_TOPIC = [
-        # (كلمات مفتاحية، ردود)
+    _GREET_OPENINGS = (
+        "السلام عليكم ورحمة الله",
+        "السلام عليكم",
+        "هلا والله",
+        "حياك الله",
+    )
+    _GREET_GENERIC_BODIES = (
+        "شفنا طلبك ونقدر نساعدك فيه",
+        "وصلنا طلبك ونقدر نخدمك فيه",
+        "حاضرين لطلبك ونقدر ننجزه لك باحتراف",
+        "نقدر نساعدك باللي تحتاجه وفق المطلوب",
+    )
+    _GREET_GENERIC_CLOSINGS = (
+        "ابشر اكتب لنا وش تحتاج بالضبط",
+        "ابشر أرسل لنا التفاصيل كاملة",
+        "وضح لنا المطلوب والموعد ونردك",
+        "ارسل التفاصيل والفريق بيكمل معك",
+    )
+    _GREET_BY_TOPIC = (
+        # (كلمات الموضوع، صيغ الإشارة للطلب، صيغ طلب التفاصيل)
         (('بحث', 'بحوث', 'مذكره', 'رساله ماجستير', 'مقترح بحث'),
-         ("السلام عليكم شفنا طلبك عن البحث نقدر نجهزه لك باحتراف ابشر كم صفحة وش المووضوع",
-          "السلام عليكم حياك الله نقدر نساعدك بالبحث كامل او اي جزء منه ابشر بالتفاصيل")),
+         ("شفنا طلبك عن البحث ونقدر نجهزه لك باحتراف",
+          "وصلنا طلب البحث ونقدر نساعدك فيه كامل أو أي جزء منه",
+          "نقدر نخدمك في تجهيز البحث وفق التعليمات"),
+         ("ابشر اكتب لنا الموضوع وعدد الصفحات",
+          "أرسل موضوع البحث والتفاصيل والموعد",
+          "وضح لنا المطلوب والجامعة وموعد التسليم")),
         (('بروجكتر', 'بروجكت', 'مشروع', 'بروزكت', 'project'),
-         ("السلام عليكم شفنا طلبك عن البروجكتر نقدر نسويه لك كامل ابشر وش المطلوب بالضبط",
-          "السلام عليكم حياك الله نقدر نجهز لك المشروع باحتراف ابشر بالتفاصيل")),
+         ("شفنا طلبك عن المشروع ونقدر ننجزه لك باحتراف",
+          "وصلنا طلب المشروع ونقدر نجهزه كامل وفق المطلوب",
+          "نقدر نساعدك بالمشروع أو بجزء محدد منه"),
+         ("ابشر أرسل تفاصيل المشروع والتعليمات",
+          "وضح لنا المطلوب والتخصص وموعد التسليم",
+          "ارسل ملف المشروع والملاحظات المطلوبة")),
         (('تقرير', 'تقارير', 'report'),
-         ("السلام عليكم شفنا طلبك عن التقرير نقدر نجهزه لك ابشر عن ايش المطلوب",
-          "السلام عليكم حياك الله نقدر نسوي لك التقارير باحتراف ابشر بالتفاصيل")),
-        (('واجب', 'واجبات', 'حل واجب', 'homework'),
-         ("السلام عليكم شفنا طلبك عن الواجب نقدر حله لك ابشر عن ايش",
-          "السلام عليكم حياك الله نقدر نخدمك بالواجبات ابشر وش المواد")),
+         ("شفنا طلبك عن التقرير ونقدر نجهزه لك باحتراف",
+          "وصلنا طلب التقرير ونقدر نساعدك بإعداده وفق المطلوب",
+          "نقدر نخدمك في كتابة التقرير وتنسيقه"),
+         ("ابشر وضح موضوع التقرير وعدد الصفحات",
+          "أرسل موضوع التقرير والتعليمات والموعد",
+          "اكتب لنا المطلوب والعناصر التي يغطيها التقرير")),
+        (('واجب', 'واجبات', 'حل واجب', 'homework', 'اسايمنت', 'assignment'),
+         ("شفنا طلبك عن الواجب ونقدر نساعدك بحله",
+          "وصلنا طلب الواجب ونقدر نخدمك فيه وفق التعليمات",
+          "نقدر نساعدك بالواجب ونوضح لك خطوات الحل"),
+         ("ابشر أرسل الأسئلة واسم المادة والموعد",
+          "وضح لنا المطلوب وارفع تعليمات الواجب",
+          "اكتب لنا المادة والأسئلة المطلوبة بالتفصيل")),
         (('برزنتيشن', 'عرض تقديمي', 'بريزنتيشن', 'presentation', 'بوور بوينت', 'باور بوينت'),
-         ("السلام عليكم شفنا طلبك عن البرزنتيشن نقدر نجهزه لك مع التصميم ابشر عن ايش",
-          "السلام عليكم حياك الله نقدر نسوي لك العرض التقديمي كامل ابشر بالتفاصيل")),
-        (('اختبار', 'اختبارات', 'كويز', 'ميدترم', 'فاينل', 'exam'),
-         ("السلام عليكم شفنا طلبك عن الاختبار نقدر نساعدك ابشر عن ايش المادة",
-          "السلام عليكم حياك الله نقدر نخدمك بالاختبارات ابشر بالتفاصيل")),
+         ("شفنا طلبك عن العرض التقديمي ونقدر نجهزه لك مع التصميم",
+          "وصلنا طلب البرزنتيشن ونقدر نعده لك وفق المطلوب",
+          "نقدر نساعدك بإعداد الشرائح وتنسيق العرض باحتراف"),
+         ("ابشر وضح الموضوع وعدد الشرائح والموعد",
+          "أرسل موضوع العرض والتعليمات ومدة العرض",
+          "اكتب لنا المطلوب وهل تحتاج تصميم أو إلقاء")),
+        (('اختبار', 'اختبارات', 'كويز', 'ميدترم', 'فاينل', 'امتحان', 'exam'),
+         ("شفنا طلبك المتعلق بالاختبار ونقدر نساعدك بالمراجعة والتحضير",
+          "وصلنا طلبك ونقدر نجهز لك مراجعة منظمة للمادة",
+          "نقدر نساعدك بشرح المادة والتدرب على الأسئلة"),
+         ("ابشر حدد المادة والموضوعات وموعد الاختبار",
+          "أرسل المادة والمنهج والتفاصيل المطلوبة",
+          "وضح لنا الموضوعات ونوع المساعدة التي تحتاجها")),
         (('تحليل', 'احصاء', 'spss', 'احصائي'),
-         ("السلام عليكم شفنا طلبك عن التحليل نقدر نطلعه لك ابشر بالتفاصيل",
-          "السلام عليكم حياك الله نقدر نسوي لك التحليل الاحصائي باحتراف ابشر وش البيانات")),
+         ("شفنا طلبك عن التحليل ونقدر نساعدك بإعداده باحتراف",
+          "وصلنا طلب التحليل الإحصائي ونقدر نعمله وفق البيانات",
+          "نقدر نخدمك بالتحليل وتفسير النتائج وتنسيقها"),
+         ("ابشر أرسل البيانات ونوع التحليل والمطلوب",
+          "وضح لنا البرنامج المطلوب والبيانات والموعد",
+          "اكتب لنا الفرضيات والمتغيرات والتفاصيل")),
         (('ترجمه', 'ترجمة', 'translate'),
-         ("السلام عليكم شفنا طلبك عن الترجمة نقدر نترجم لك باحتراف ابشر عن ايش",
-          "السلام عليكم حياك الله نقدر نساعدك بالترجمة ابشر بلغة والكمية")),
-    ]
+         ("شفنا طلبك عن الترجمة ونقدر ننجزها لك باحتراف",
+          "وصلنا طلب الترجمة ونقدر نساعدك مع الحفاظ على المعنى",
+          "نقدر نخدمك بترجمة النص ومراجعته لغويًا"),
+         ("ابشر حدد اللغة وعدد الكلمات والموعد",
+          "أرسل النص واللغة المطلوبة والتفاصيل",
+          "وضح لنا نوع المحتوى واللغتين وموعد التسليم")),
+    )
+
+    @staticmethod
+    def _normalize_topic_text(value: str) -> str:
+        """تطبيع خفيف يلتقط الاختلافات الإملائية بلا أي خدمة خارجية."""
+        t = str(value or '').lower()
+        t = re.sub(r'[\u064B-\u065F\u0670\u0640]', '', t)
+        t = re.sub(r'[أإآ]', 'ا', t)
+        return t.replace('ة', 'ه').replace('ى', 'ي')
+
+    def _greeting_candidates(self, raw_text: str) -> List[str]:
+        """يبني صياغات مختلفة وكلها مرتبطة بموضوع الطلب نفسه."""
+        t = self._normalize_topic_text(raw_text)
+        bodies = self._GREET_GENERIC_BODIES
+        closings = self._GREET_GENERIC_CLOSINGS
+        for keywords, topic_bodies, topic_closings in self._GREET_BY_TOPIC:
+            if any(self._normalize_topic_text(k) in t for k in keywords):
+                bodies, closings = topic_bodies, topic_closings
+                break
+        out: List[str] = []
+        seen = set()
+        for body in bodies:
+            for closing in closings:
+                for opening in self._GREET_OPENINGS:
+                    text = re.sub(
+                        r'\s+', ' ', f'{opening} {body} {closing}').strip()
+                    if text not in seen:
+                        seen.add(text)
+                        out.append(text)
+        return out
+
+    def greeting_plan(self, raw_text: str, count: int) -> List[str]:
+        """يعيد count ردود مختلفة؛ لا يتكرر النص بين حسابات الطلب."""
+        try:
+            count = max(0, int(count))
+        except Exception:
+            count = 0
+        if not count:
+            return []
+        candidates = self._greeting_candidates(raw_text)
+        if not candidates:
+            return []
+        # الحسابات الحالية أقل بكثير من هذه القائمة، لكن التوسعة تضمن
+        # عدم تكرار النص حتى لو أضاف المشغل أسطولًا كبيرًا لاحقًا.
+        if count > len(candidates):
+            base = list(candidates)
+            for suffix in (' وفريقنا جاهز لخدمتك', ' وبنردك بأسرع وقت',
+                           ' ونحن معك خطوة بخطوة'):
+                candidates.extend(text + suffix for text in base)
+                if len(candidates) >= count:
+                    break
+        count = min(count, len(candidates))
+        start = self._reply_rr % len(candidates)
+        self._reply_rr = (self._reply_rr + count) % len(candidates)
+        return [candidates[(start + i) % len(candidates)] for i in range(count)]
 
     def pick_greeting(self, raw_text: str) -> str:
-        """اختيار الرد حسب موضوع الطلب؛ وإلا فدورة على الردود العامة."""
-        try:
-            t = str(raw_text or '').lower()
-            for keywords, replies in self._GREET_BY_TOPIC:
-                if any(k in t for k in keywords):
-                    return random.choice(replies)
-            self._rr += 1
-            return self._GREET_GENERIC[self._rr % len(self._GREET_GENERIC)]
-        except Exception:
-            return self._GREET_GENERIC[0]
+        """واجهة التوافق القديمة: تختار ردًا واحدًا من الخطة نفسها."""
+        planned = self.greeting_plan(raw_text, 1)
+        return planned[0] if planned else self._GREET_GENERIC_BODIES[0]
 
     # ------------------------------------------------------------------
     # الحسابات
@@ -207,8 +311,20 @@ class AutoReplyEngine:
         """إبقاء ذاكرة تبريد العملاء محدودة (أسبوع)."""
         if len(self._contacted) > 5000:
             cutoff = datetime.now() - timedelta(days=7)
-            for sid in [s for s, t in self._contacted.items() if t < cutoff]:
-                self._contacted.pop(sid, None)
+            for key in [k for k, t in self._contacted.items() if t < cutoff]:
+                self._contacted.pop(key, None)
+
+    def _prune_request_done(self, now_mono: Optional[float] = None):
+        """منع تكرار الطلب 24 ساعة مع سقف ذاكرة ثابت للطلبات المنتهية."""
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        cutoff = now_mono - 86400
+        for key in [k for k, ts in self._request_done.items() if ts < cutoff]:
+            self._request_done.pop(key, None)
+        if len(self._request_done) > 10000:
+            oldest = sorted(
+                self._request_done.items(), key=lambda item: item[1])
+            for key, _ in oldest[:len(self._request_done) - 10000]:
+                self._request_done.pop(key, None)
 
     # ------------------------------------------------------------------
     # زرع الكيان — كي يستطيع حساب الرد مخاطبة العميل مباشرة حتى لو لم
@@ -216,19 +332,76 @@ class AutoReplyEngine:
     # الالتقاط إلى جلسة حساب الرد. (نمط Telethon القياسي، بلا رسائل.)
     # ------------------------------------------------------------------
 
-    async def _resolve_entity(self, ar_client, sender_id: int, source_phone: str):
+    async def _resolve_entity(self, ar_client, sender_id: int, source_phone: str,
+                              username: str = ''):
+        """يحل العميل بالمعرف وusername معًا ثم يزرع الكيان عند الحاجة.
+
+        كانت username تصل إلى greet ولا تُستخدم؛ لذلك كان فشل access hash
+        يوقف الرد رغم وجود عنوان عام صالح. الآن يجري المساران بالتوازي،
+        ولا يعتمد النجاح على حساب الالتقاط وحده.
+        """
+        uname = str(username or '').strip().lstrip('@')
+        targets = [int(sender_id)]
+        if uname:
+            targets.append(uname)
+
+        async def _try_targets(client, timeout_s):
+            tasks = []
+            pending = set()
+            for target in targets:
+                try:
+                    tasks.append(asyncio.create_task(client.get_entity(target)))
+                except Exception:
+                    continue
+            if not tasks:
+                return None
+            pending = set(tasks)
+            deadline = asyncio.get_running_loop().time() + timeout_s
+            try:
+                # أول حل ناجح يكفي؛ لا ننتظر مهلة المعرف إذا نجح username
+                # فورًا، ونلغي المحاولات المتبقية حتى لا تبقى بالخلفية.
+                while pending:
+                    remaining = max(0, deadline - asyncio.get_running_loop().time())
+                    if remaining <= 0:
+                        break
+                    done, pending = await asyncio.wait(
+                        pending, timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break
+                    first_entity = None
+                    for task in done:
+                        try:
+                            ent = task.result()
+                        except Exception:
+                            continue
+                        if ent is not None and first_entity is None:
+                            first_entity = ent
+                    # استهلك نتائج كل المهام المنتهية أولًا حتى لا يبقى
+                    # استثناء غير مقروء عندما يسبق أحد الحلين الآخر.
+                    if first_entity is not None:
+                        return first_entity
+                return None
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
         try:
-            ent = await asyncio.wait_for(
-                ar_client.get_entity(sender_id), timeout=6)
+            ent = await _try_targets(ar_client, 3)
             if ent is not None:
                 return ent
         except Exception:
             pass
-        # زرع من حساب الالتقاط (رأى المرسل — الـaccess hash في جلسته)
+
+        # زرع من حساب الالتقاط الذي رأى المرسل ويحمل access hash.
         try:
             clients = getattr(self._m, 'user_clients', None) or {}
             src = clients.get(str(source_phone or ''))
-            if src is None:
+            if src is None or not getattr(
+                    src, 'is_connected', lambda: False)():
+                src = None
                 for c in clients.values():
                     try:
                         if c is not None and c.is_connected():
@@ -238,15 +411,13 @@ class AutoReplyEngine:
                         continue
             if src is None:
                 return None
-            ent = await asyncio.wait_for(src.get_entity(sender_id), timeout=8)
+            ent = await _try_targets(src, 4)
             if ent is None:
                 return None
             sess = getattr(ar_client, 'session', None)
             if sess is not None and hasattr(sess, 'process_entities'):
                 sess.process_entities(ent)
-            ent2 = await asyncio.wait_for(
-                ar_client.get_entity(sender_id), timeout=6)
-            return ent2
+            return await _try_targets(ar_client, 3)
         except Exception as e:
             logger.debug(f"[AUTOREPLY] entity plant failed uid={sender_id}: {e}")
             return None
@@ -255,14 +426,122 @@ class AutoReplyEngine:
     # النقطة الرئيسية — تُستدعى بعد نشر تنبيه الطلب (fire-and-forget)
     # ------------------------------------------------------------------
 
+    async def _floodwait_blocked(self, phone: str) -> bool:
+        """فحص التقييد المشترك بلا جعل عطل قاعدة البيانات يوقف الرد."""
+        try:
+            fwm = getattr(self._m, 'floodwait_mgr', None)
+            if fwm is None:
+                return False
+            blocked, remaining = await fwm.is_blocked(phone)
+            if blocked:
+                logger.info(
+                    f"[AUTOREPLY] phone={phone} floodwait-blocked "
+                    f"({remaining}s left) — skipped, no attempt")
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _send_greeting(self, acc: Dict, text: str, sid: int,
+                             username: str, chat_id: int, msg_id: int,
+                             source_phone: str) -> bool:
+        """إرسال مستقل لحساب واحد؛ فشله لا يلغي مهام الحسابات الأخرى."""
+        phone, client = acc['phone'], acc['client']
+        contact_key = (sid, phone)
+        try:
+            ent = await self._resolve_entity(
+                client, sid, source_phone, username)
+            if ent is None:
+                self.stats['skip_entity'] += 1
+                return False
+
+            await asyncio.wait_for(client.send_message(ent, text), timeout=12)
+
+            now = datetime.now()
+            self._sent_today[phone] = self._sent_today.get(phone, 0) + 1
+            self._next_allowed[phone] = now + timedelta(
+                seconds=self.min_interval_s + random.randint(0, 60))
+            self._last_send[phone] = now
+            self._contacted[contact_key] = now
+            self.stats['sent_total'] += 1
+            logger.info(
+                f"[AUTOREPLY] ✅ greeting sent uid={sid} "
+                f"from={phone} chat={chat_id} msg={msg_id} "
+                f"today={self._sent_today[phone]}/{self.daily_cap}")
+            return True
+
+        except Exception as e:
+            ename = type(e).__name__
+            estr = str(e) or ''
+            if 'FloodWait' in ename or 'FLOOD_WAIT' in estr.upper():
+                try:
+                    wait_s = int(getattr(e, 'seconds', 0) or 60)
+                except Exception:
+                    wait_s = 60
+                # احترام المدة كاملة +30ث، وتسجيلها لكل مسارات الحساب.
+                self._next_allowed[phone] = (
+                    datetime.now() + timedelta(seconds=wait_s + 30))
+                try:
+                    fwm = getattr(self._m, 'floodwait_mgr', None)
+                    if fwm is not None:
+                        await fwm.block(phone, wait_s + 30)
+                except Exception:
+                    pass
+                self.stats['flood_events'] += 1
+                logger.warning(
+                    f"[AUTOREPLY] FloodWait {wait_s}s on {phone} — "
+                    "full duration registered in DB, account paused "
+                    "(no retry on this account)")
+                await self._notify_team_flood(
+                    phone, wait_s + 30, f"FloodWait {wait_s} ثانية")
+                return False
+
+            if 'PeerFlood' in ename or 'PEER_FLOOD' in estr.upper():
+                self._next_allowed[phone] = (
+                    datetime.now() + timedelta(hours=24))
+                try:
+                    fwm = getattr(self._m, 'floodwait_mgr', None)
+                    if fwm is not None:
+                        await fwm.block(phone, 86400)
+                except Exception:
+                    pass
+                self.stats['flood_events'] += 1
+                logger.warning(
+                    f"[AUTOREPLY] PeerFlood on {phone} — paused 24h "
+                    "(حد تلغرام — الحساب يرتاح، لا إعادة محاولة)")
+                await self._notify_team_flood(
+                    phone, 86400, "PeerFlood — 24 ساعة كاملة")
+                return False
+
+            if 'UserPrivacyRestricted' in ename or 'privacy' in estr.lower():
+                self.stats['skip_privacy'] += 1
+                logger.info(
+                    f"[AUTOREPLY] uid={sid} PM restricted via {phone} — "
+                    "other accounts continue")
+                return False
+
+            self.stats['send_errors'] += 1
+            logger.warning(
+                f"[AUTOREPLY] send failed via {phone}: {ename}: {estr}")
+            return False
+        finally:
+            # تحرير الحجز دائمًا، بما فيه Timeout وFloodWait والإلغاء.
+            self._account_inflight.discard(phone)
+            self._contact_inflight.discard(contact_key)
+
     async def greet(self, sender_id: int, sender_display: str,
                     username: str, chat_id: int, msg_id: int,
                     raw_text: str, source_phone: str = '') -> bool:
-        """يرسل التحية الأولى لصاحب الطلب من حساب رد متاح.
+        """يرد كل حساب متاح بالتوازي بنص مختلف ومناسب للطلب.
 
-        غير قاتلة تمامًا: أي فشل يُسجل ويُرجع False — تنبيه القناة
-        وزر 🔴 التواصل اليدوي يبقيان المسار الاحتياطي.
+        النجاح يعني وصول رد واحد على الأقل. تكرار الطلب أو فشل حساب لا
+        يوقف بقية الحسابات، وأي استثناء غير قاتل لمسار نشر الطلب.
         """
+        request_key = (int(chat_id or 0), int(msg_id or 0))
+        request_reserved = False
+        eligible: List[Dict] = []
+        dispatch_started = False
+        sid = 0
         try:
             if not self.enabled:
                 self.stats['skip_disabled'] += 1
@@ -271,13 +550,18 @@ class AutoReplyEngine:
             if sid <= 0:
                 return False  # مرسل مجهول/قناة — لا وجهة
 
-            # تبريد العميل: تحية واحدة فقط لكل 24 ساعة
-            self._prune_contacted()
-            last = self._contacted.get(sid)
-            if last and datetime.now() - last < timedelta(hours=self.contact_cooldown_h):
+            # لا يوجد await بين فحص الطلب وحجزه: التنبيه الأصلي وإعادة
+            # المحاولة بعد FloodWait لا يستطيعان بدء إرسالين للطلب نفسه.
+            now_mono = time.monotonic()
+            self._prune_request_done(now_mono)
+            if (request_key in self._request_inflight or
+                    request_key in self._request_done):
                 self.stats['skip_dedup'] += 1
                 return False
+            self._request_inflight.add(request_key)
+            request_reserved = True
 
+            self._prune_contacted()
             self._rollover_day_if_needed()
             accounts = await self._autoreply_accounts()
             if not accounts:
@@ -285,120 +569,86 @@ class AutoReplyEngine:
                 logger.info(
                     "[AUTOREPLY] no connected autoreply accounts — skipping "
                     f"uid={sid} (manual 🔴 button remains)")
-                # [AUTOREPLY-READY v4.5.16] تذكير مُخنَّق للمُشغّل —
-                # نظام صامت = نظام ميت: المُشغّل يعرف أن التحيات
-                # لا تُرسل ومَنْ يضيف الحساب. مرة كل 6 ساعات كحد أقصى.
                 await self._remind_owner_no_accounts()
                 return False
 
-            text = self.pick_greeting(raw_text)
+            # فحص قيود DB لكل الحسابات بالتوازي بدل انتظارها واحدًا واحدًا.
+            flood_checks = await asyncio.gather(
+                *(self._floodwait_blocked(str(a['phone'])) for a in accounts),
+                return_exceptions=True)
 
-            # محاولتان كحد أقصى (سرعة + بساطة): الحساب المختار ثم التالي
-            tried: List[str] = []
-            for _ in range(2):
-                acc = self._pick_account(
-                    [a for a in accounts if a['phone'] not in tried])
-                if acc is None:
-                    self.stats['skip_cap'] += 1
-                    return False
-                phone, client = acc['phone'], acc['client']
-                tried.append(phone)
-                # [FLOOD-SAFE v4.5] احترام سجل التقييد المشترك (DB) من كل
-                # المسارات (انضمام/رد/زر أحمر) — حساب مقيّد لا يُجرَّب أصلًا:
-                try:
-                    _fwm = getattr(self._m, 'floodwait_mgr', None)
-                    if _fwm is not None:
-                        _bl, _rem = await _fwm.is_blocked(phone)
-                        if _bl:
-                            logger.info(
-                                f"[AUTOREPLY] phone={phone} floodwait-blocked "
-                                f"({_rem}s left) — skipped, no attempt")
-                            continue
-                except Exception:
-                    pass
-                try:
-                    ent = await self._resolve_entity(client, sid, source_phone)
-                    if ent is None:
-                        self.stats['skip_entity'] += 1
-                        continue  # جرّب الحساب التالي (قد يشاركه المجموعة)
-
-                    await asyncio.wait_for(
-                        client.send_message(ent, text), timeout=12)
-
-                    # نجح ✅ — حدّث الحالة
-                    now = datetime.now()
-                    self._sent_today[phone] = self._sent_today.get(phone, 0) + 1
-                    self._next_allowed[phone] = now + timedelta(
-                        seconds=self.min_interval_s + random.randint(0, 60))
-                    self._last_send[phone] = now
-                    self._contacted[sid] = now
-                    self.stats['sent_total'] += 1
-                    logger.info(
-                        f"[AUTOREPLY] ✅ greeting sent uid={sid} "
-                        f"from={phone} chat={chat_id} msg={msg_id} "
-                        f"today={self._sent_today[phone]}/{self.daily_cap}")
-                    return True
-
-                except Exception as e:
-                    ename = type(e).__name__
-                    estr = str(e) or ''
-                    if 'FloodWait' in ename or 'FLOOD_WAIT' in estr.upper():
-                        try:
-                            wait_s = int(getattr(e, 'seconds', 0) or 60)
-                        except Exception:
-                            wait_s = 60
-                        # [FLOOD-SAFE v4.5] احترام المدة كاملة +30ث هامش —
-                        # لا تقصير أبدًا. التسجيل في floodwait_mgr (DB)
-                        # يجعل كل المسارات (انضمام/رد/زر أحمر) ترفض الحساب
-                        # فورًا حتى انتهاء المدة — البوت لا «يضل يحاول».
-                        self._next_allowed[phone] = (
-                            datetime.now() + timedelta(seconds=wait_s + 30))
-                        try:
-                            _fwm = getattr(self._m, 'floodwait_mgr', None)
-                            if _fwm is not None:
-                                await _fwm.block(phone, wait_s + 30)
-                        except Exception:
-                            pass
-                        self.stats['flood_events'] += 1
-                        logger.warning(
-                            f"[AUTOREPLY] FloodWait {wait_s}s on {phone} — "
-                            f"full duration registered in DB, account paused "
-                            f"(no retry on this account)")
-                        await self._notify_team_flood(
-                            phone, wait_s + 30, f"FloodWait {wait_s} ثانية")
-                        continue
-                    if 'PeerFlood' in ename or 'PEER_FLOOD' in estr.upper():
-                        # [FLOOD-SAFE v4.5] إجهاد حقيقي من تلغرام — الحساب
-                        # يرتاح 24 ساعة كاملة + تسجيل DB لكل المسارات.
-                        self._next_allowed[phone] = (
-                            datetime.now() + timedelta(hours=24))
-                        try:
-                            _fwm = getattr(self._m, 'floodwait_mgr', None)
-                            if _fwm is not None:
-                                await _fwm.block(phone, 86400)
-                        except Exception:
-                            pass
-                        self.stats['flood_events'] += 1
-                        logger.warning(
-                            f"[AUTOREPLY] PeerFlood on {phone} — paused 24h "
-                            f"(حد تلغرام — الحساب يرتاح، لا إعادة محاولة)")
-                        await self._notify_team_flood(
-                            phone, 86400, "PeerFlood — 24 ساعة كاملة")
-                        continue
-                    if 'UserPrivacyRestricted' in ename or 'privacy' in estr.lower():
-                        self.stats['skip_privacy'] += 1
-                        logger.info(
-                            f"[AUTOREPLY] uid={sid} PM restricted — skipped")
-                        return False
-                    self.stats['send_errors'] += 1
-                    logger.warning(
-                        f"[AUTOREPLY] send failed via {phone}: {ename}: {estr}")
+            eligible = []
+            contact_skips = 0
+            account_skips = 0
+            now = datetime.now()
+            cooldown = timedelta(hours=self.contact_cooldown_h)
+            # مقطع الحجز متزامن بالكامل: بعد كل await نعيد فحص التوفر،
+            # ثم نحجز الحساب والعميل قبل أن يعمل أي task آخر.
+            for acc, blocked in zip(accounts, flood_checks):
+                phone = str(acc.get('phone') or '')
+                contact_key = (sid, phone)
+                if blocked is True:
+                    account_skips += 1
                     continue
+                last = self._contacted.get(contact_key)
+                if (contact_key in self._contact_inflight or
+                        (last and now - last < cooldown)):
+                    contact_skips += 1
+                    continue
+                if (phone in self._account_inflight or
+                        not self._account_available(phone, now)):
+                    account_skips += 1
+                    continue
+                self._account_inflight.add(phone)
+                self._contact_inflight.add(contact_key)
+                eligible.append(acc)
 
-            return False
+            if not eligible:
+                if contact_skips and not account_skips:
+                    self.stats['skip_dedup'] += 1
+                else:
+                    self.stats['skip_cap'] += 1
+                return False
+
+            texts = self.greeting_plan(raw_text, len(eligible))
+            if len(texts) != len(eligible) or len(set(texts)) != len(texts):
+                # حارس دفاعي: لا إرسال أصلًا إذا لم تضمن الخطة نصًا فريدًا
+                # لكل حساب. يحرر كل الحجوزات ولا يترك الحسابات معلقة.
+                for acc in eligible:
+                    phone = str(acc['phone'])
+                    self._account_inflight.discard(phone)
+                    self._contact_inflight.discard((sid, phone))
+                self.stats['send_errors'] += 1
+                logger.error("[AUTOREPLY] greeting plan was not unique — aborted")
+                return False
+
+            dispatch_started = True
+            results = await asyncio.gather(
+                *(self._send_greeting(
+                    acc, text, sid, str(username or ''), int(chat_id or 0),
+                    int(msg_id or 0), str(source_phone or ''))
+                  for acc, text in zip(eligible, texts)),
+                return_exceptions=True)
+            sent = sum(1 for result in results if result is True)
+            logger.info(
+                f"[AUTOREPLY] request done chat={chat_id} msg={msg_id}: "
+                f"{sent}/{len(eligible)} greetings sent")
+            return sent > 0
         except Exception as e:
             logger.warning(f"[AUTOREPLY] greet error (non-fatal): {e}")
             return False
+        finally:
+            if eligible and not dispatch_started:
+                # أي خلل أثناء تجهيز الخطة يسبق الإرسال؛ حرر كل ما حجزته
+                # هذه الدعوة حتى لا تتعطل الحسابات في الطلبات التالية.
+                for acc in eligible:
+                    phone = str(acc.get('phone') or '')
+                    self._account_inflight.discard(phone)
+                    self._contact_inflight.discard((sid, phone))
+            if request_reserved:
+                self._request_inflight.discard(request_key)
+                # رسالة المجموعة معرفها ثابت؛ TTL يمنع نمو الذاكرة بلا حد.
+                self._request_done[request_key] = time.monotonic()
 
     # ------------------------------------------------------------------
     # [AUTOREPLY-READY v4.5.16] تذكير المُشغّل بغياب حسابات الرد
@@ -434,9 +684,9 @@ class AutoReplyEngine:
                 "2. اختر «💬 حساب رد تلقائي (Auto-Reply)»\n"
                 "3. أرسل رقم الحساب بالصيغة الدولية (+966...)\n"
                 "4. أرسل كود تيليجرام الذي يصله الحساب\n\n"
-                "بعد الاتصال يبدأ الرد فورًا — تحية أولى لكل طلب "
-                "جديد خلال ثوانٍ، وحدود الأمان: 25 تحية/يوم للحساب، "
-                "فاصل ≥ 4 دقائق، وتحية واحدة لكل عميل في 24 ساعة.\n\n"
+                "بعد الاتصال يبدأ الرد فورًا — رد أولي من كل حساب متاح "
+                "بنص مختلف خلال ثوانٍ، وحدود الأمان: 25 رسالة/يوم للحساب، "
+                "فاصل ≥ 4 دقائق، وتبريد العميل 24 ساعة لكل حساب.\n\n"
                 "هذا التذكير مرة كل 6 ساعات فقط.",
                 link_preview=False)
             logger.info(
@@ -514,6 +764,6 @@ class AutoReplyEngine:
             f"⚙️ enabled={self.enabled} | سقف/يوم={self.daily_cap} | "
             f"فاصل≥{self.min_interval_s}ث | تبريد العميل={self.contact_cooldown_h}س",
             "",
-            "🎯 مهمة الحساب: التحية الأولى فقط — بعدها يكمل الفريق البشري",
+            "🎯 كل حساب متاح يرد أوليًا بنص مختلف مناسب للطلب، ثم يكمل الفريق البشري",
         ]
         return "\n".join(lines)

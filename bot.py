@@ -22,6 +22,7 @@ Telegram Help Requests Monitor - v7
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import os
 import random
@@ -5330,7 +5331,7 @@ class IgnoreStore:
 # -------------------------------------------------------------------
 
 class _PollingEventShim:
-    """غلاف خفيف يحوّل رسالة get_messages (الاستطلاع) إلى كائن يشبه
+    """غلاف خفيف يحوّل رسالة get_messages (استطلاع أو reconcile) إلى كائن
     حدث NewMessage بما يقرؤه _handle_request_path فقط (كل القراءات
     getattr دفاعية هناك): chat (title/username/broadcast/megagroup)
     + sender/sender_id + raw_text + id + get_sender().
@@ -5341,12 +5342,14 @@ class _PollingEventShim:
     get_sender يؤجَّل للطلب الداخلي الموجود أصلًا في مسار الطلبات).
     """
 
-    __slots__ = ('_msg', '_chat_info', '_via_polling_net')
+    __slots__ = (
+        '_msg', '_chat_info', '_via_polling_net', '_via_reconcile_net')
 
-    def __init__(self, msg, chat_info: dict):
+    def __init__(self, msg, chat_info: dict, via: str = 'polling'):
         self._msg = msg
         self._chat_info = chat_info or {}
-        self._via_polling_net = True  # علامة إنقاذ (للعداد والمقاييس)
+        self._via_polling_net = (via == 'polling')
+        self._via_reconcile_net = (via == 'reconcile')
 
     # --- خصائص يشبه الحدث ---
     @property
@@ -5399,6 +5402,57 @@ class _PollingEventShim:
         return None
 
 
+class _CapturedRequestEventShim:
+    """حدث طلب محلي من لقطة Raw بعد ورود حذف الأصل.
+
+    لا يحمل مرجعًا لرسالة Telegram ولا يعيد جلبها. لا يُنشأ إلا بعد أن
+    يتحقق مسار الإنقاذ من كيان المجموعة والمرسل؛ لذلك تبقى بوابتا
+    groups-only وbot-filter حاسمتين حتى عندما لا يصل NewMessage.
+    """
+
+    __slots__ = (
+        '_raw_text', '_chat_id', '_msg_id', '_sender_id', '_chat',
+        '_sender', '_capture_first_at', '_via_capture_rescue')
+
+    def __init__(self, snapshot, chat, sender):
+        self._raw_text = str(snapshot.get('raw_text') or '')
+        self._chat_id = int(snapshot['chat_id'])
+        self._msg_id = int(snapshot['msg_id'])
+        self._sender_id = int(snapshot.get('sender_id') or 0)
+        self._chat = chat
+        self._sender = sender
+        self._capture_first_at = float(snapshot.get('captured_at') or 0)
+        self._via_capture_rescue = True
+
+    @property
+    def raw_text(self):
+        return self._raw_text
+
+    @property
+    def id(self):
+        return self._msg_id
+
+    @property
+    def chat_id(self):
+        return self._chat_id
+
+    @property
+    def sender_id(self):
+        return self._sender_id
+
+    @property
+    def chat(self):
+        return self._chat
+
+    @property
+    def sender(self):
+        return self._sender
+
+    @property
+    def is_private(self):
+        return False
+
+
 # -------------------------------------------------------------------
 # Monitor (Multi-User)
 # -------------------------------------------------------------------
@@ -5445,6 +5499,10 @@ class Monitor:
         # حقيقي يستحق العلم الفوري). الحسابات الميتة منذ الإقلاع (معروفة
         # للمالك) = سجل فقط — هذا هو مصدر التكرار المزعج بعد كل نشر.
         self._connected_once_phones: Set[str] = set()
+        # READY لحظي ومستقل عن _connected_once_phones التاريخية: لا يُضاف
+        # الحساب إلا بعد connect + authorize + تسجيل handlers، ويُحذف فور
+        # الفشل/الانقطاع/التنظيف. اتصال منفذ الشبكة وحده ليس جاهزية.
+        self._ready_user_phones: Set[str] = set()
         # [SESSION-GUARD v1.0] هواتف ماتت جلستها طرفيًا (أنهى مالكها
         # الجلسات من إعدادات تيليجرام / أُبطل المفتاح) — بوابة القناة
         # (ChannelGate) تقرؤها لتطرد المشترك غير الحي فورًا (أمر المُشغّل
@@ -5692,6 +5750,44 @@ class Monitor:
             catch_up=True,  # ← يسحب updates الفائتة بعد أي انقطاع
             flood_sleep_threshold=60,  # ← ينتظر 60s تلقائياً وقت FloodWait
         )
+
+    def _account_log_id(self, phone: str) -> str:
+        """معرّف ثابت قصير للسجلات دون هاتف أو سر قابل للكشف.
+
+        يستخدم API_HASH الموجود كمفتاح HMAC داخلي فقط؛ لا يُنشئ ملف أسرار
+        ولا يطبع المفتاح. عند غيابه (كائنات اختبار قديمة) يبقى الإخراج آمناً.
+        """
+        try:
+            secret = str(
+                getattr(getattr(self, 'config', None), 'api_hash', '')
+                or os.getenv('API_HASH', '') or '')
+            if not secret:
+                return 'acct_unavailable'
+            digest = hmac.new(
+                secret.encode('utf-8'),
+                b'wabot-account-log-v1\x00' + str(phone).encode('utf-8'),
+                hashlib.sha256,
+            ).hexdigest()
+            return 'A' + digest[:12]
+        except Exception:
+            return 'acct_unavailable'
+
+    def _is_user_ready(self, phone: str, client=None) -> bool:
+        """متصل شبكيًا + اجتاز التفويض + سجّل handlers في هذه الجولة."""
+        try:
+            if client is None:
+                client = self.user_clients.get(phone)
+            return bool(
+                client and client.is_connected()
+                and phone in getattr(self, '_ready_user_phones', set()))
+        except Exception:
+            return False
+
+    def _ready_user_count(self) -> int:
+        """العدد الموحّد للتقارير: لا يعدّ العميل غير المكتمل."""
+        return sum(
+            1 for phone, client in self.user_clients.items()
+            if self._is_user_ready(phone, client))
 
     def _register_handlers(self):
         if self._handlers_registered: return
@@ -6308,7 +6404,7 @@ class Monitor:
                     for w in autoreplies:
                         _ac = self.user_clients.get(w['phone'])
                         try:
-                            if _ac is not None and _ac.is_connected():
+                            if self._is_user_ready(w['phone'], _ac):
                                 ar_conn += 1
                         except Exception:
                             pass
@@ -6316,12 +6412,12 @@ class Monitor:
                         getattr(self, 'autoreply', None), 'enabled', False)) else "🔴 لا يوجد حساب متصل"
 
                     # عدد المتصلين فعلياً
-                    connected_count = sum(1 for c in self.user_clients.values() if c and c.is_connected())
+                    connected_count = self._ready_user_count()
                     disconnected = []
                     for w in watchers:
                         ph = w['phone']
                         c = self.user_clients.get(ph)
-                        if not c or not c.is_connected():
+                        if not self._is_user_ready(ph, c):
                             disconnected.append(ph)
 
                     # join_paused state
@@ -6603,7 +6699,7 @@ class Monitor:
                     all_accounts = await self.db.get_active_watchers()
                     supa_count = len(all_accounts)
                     started_count = len(self.user_clients)
-                    connected_count = sum(1 for c in self.user_clients.values() if c and c.is_connected())
+                    connected_count = self._ready_user_count()
                     sqlite_tables = await self.db._sqlite_list_tables()
                     has_watchers_table = 'watchers' in sqlite_tables
                     lines = [
@@ -6619,7 +6715,7 @@ class Monitor:
                         ph = w.get('phone', '?')
                         rl = w.get('role', 'monitor')
                         conn = self.user_clients.get(ph)
-                        icon = "✅" if (conn and conn.is_connected()) else "❌"
+                        icon = "✅" if self._is_user_ready(ph, conn) else "❌"
                         lines.append(f"   {icon} {ph} (role={rl})")
                     lines.append("")
                     if has_watchers_table:
@@ -6721,16 +6817,21 @@ class Monitor:
         """تسجيل معالجات الرسائل لكل user_client.
 
         معالجات ثلاثة:
-        0. Raw MTProto hook (PR-3) — طبقة إضافية فائقة السرعة لالتقاط
-           الروابط قبل تطبيع Telethon. يكتب LRB فقط (supplementary).
-        1. NewMessage — يخزن كل رسالة في cache فور وصولها (قبل أي معالجة بطيئة)
+        0. Raw MTProto hook — لقطة Capture First محلية قبل التطبيع، ثم
+           LRB supplementary لمسار الروابط عند تفعيله.
+        1. NewMessage — يكمل اللقطة ثم يخزن الرسالة قبل المعالجة البطيئة
         2. MessageDeleted — لو حُذفت رسالة، نسحبها من cache ونعالجها فوراً
         """
         client = self.user_clients.get(phone)
         if not client: return
-        # [PR-3] Raw MTProto hook — supplementary, never replaces NewMessage.
-        # يلتقط updateNewMessage / updateNewChannelMessage قبل تطبيع Telethon،
-        # يكتب LRB فقط (روابط normalized) لأسرع التقاط ممكن. الفشل لا يكسر البوت.
+        # حارس دفاعي إضافي: العميل نفسه لا يحمل نسخًا مكررة من المعالجات
+        # حتى لو استُدعيت هذه الميثود خارج مسار الجاهزية بالخطأ.
+        if getattr(client, '_rn_handlers_registered', False):
+            return
+        account_id = self._account_log_id(phone)
+        # Raw MTProto hook — supplementary, never replaces NewMessage.
+        # يلتقط updateNewMessage / updateNewChannelMessage قبل التطبيع؛
+        # اللقطة العامة أولًا، ثم LRB للروابط عند تفعيل مهمته. الفشل لا يكسر البوت.
         try:
             from telethon.tl.types import (UpdateNewMessage,
                                             UpdateNewChannelMessage)
@@ -6740,7 +6841,7 @@ class Monitor:
             )
         except Exception as raw_e:
             logging.warning(
-                f"[RAW-HOOK] registration failed for {phone}: {raw_e} "
+                f"[RAW-HOOK] registration failed for {account_id}: {raw_e} "
                 f"— NewMessage still active (supplementary layer only)"
             )
         # معالج الرسائل الجديدة — يخزن في cache أولاً، ثم يعالج
@@ -6753,7 +6854,13 @@ class Monitor:
             lambda e: self._on_message_deleted(e, phone),
             events.MessageDeleted()
         )
-        logging.info(f"User handlers registered for {phone} (Raw + NewMessage + MessageDeleted)")
+        try:
+            client._rn_handlers_registered = True
+        except Exception:
+            pass
+        logging.info(
+            f"User handlers registered for {account_id} "
+            f"(Raw + NewMessage + MessageDeleted)")
 
     @staticmethod
     def _normalize_raw_chat_id(peer_id) -> Optional[int]:
@@ -6782,18 +6889,274 @@ class Monitor:
             return None
         return None
 
+    _REQUEST_CAPTURE_MAX = 2048
+    _REQUEST_CAPTURE_TTL_S = 120
+    _REQUEST_CAPTURE_RESOLVE_MAX_CLIENTS = 4
+    _REQUEST_CAPTURE_RESOLVE_TIMEOUT_S = 0.5
+
+    def _capture_request_snapshot_sync(self, raw_text: str, chat_id, msg_id,
+                                       source_phone: str, sender_id=0,
+                                       via: str = 'new_message'):
+        """لقطة Capture First محلية خالصة: بلا await أو DB أو Telegram API.
+
+        تُستدعى فقط بعد حارس النطاق (مجموعة مراقبة، وليست محادثة خاصة أو
+        قناة إخراج). أول حساب يلتقط (chat_id, msg_id) يثبّت النص ووقته؛
+        بقية الحسابات وRaw/NewMessage يكمّلون الرؤية بلا استبدال اللقطة
+        الأولى. الذاكرة محدودة بسقف ثابت، والتنظيف الدوري مع msg_cache.
+        """
+        if chat_id is None or msg_id is None:
+            return None
+        try:
+            key = (int(chat_id), int(msg_id))
+            sid = int(sender_id or 0)
+        except (TypeError, ValueError):
+            return None
+        text = str(raw_text or '')
+        now = time.time()
+        store = getattr(self, '_request_capture_snapshots', None)
+        if not isinstance(store, dict):
+            store = self._request_capture_snapshots = {}
+        snap = store.get(key)
+        if snap is None:
+            snap = {
+                'raw_text': text,
+                'chat_id': key[0],
+                'msg_id': key[1],
+                'sender_id': sid,
+                'source_phone': str(source_phone or ''),
+                'captured_at': now,
+                'received_at': now,
+                'raw_seen': via == 'raw',
+                'new_message_seen': via == 'new_message',
+                'polling_seen': via == 'polling',
+                'reconcile_seen': via == 'reconcile',
+                'delete_rescue_pending': False,
+                'delete_rescue_dispatched': False,
+            }
+            store[key] = snap
+            self._request_capture_total = getattr(
+                self, '_request_capture_total', 0) + 1
+            try:
+                cap = max(128, int(getattr(
+                    self, '_REQUEST_CAPTURE_MAX', 2048) or 2048))
+            except (TypeError, ValueError):
+                cap = 2048
+            while len(store) > cap:
+                oldest_key = next(iter(store))
+                if oldest_key == key and len(store) == 1:
+                    break
+                store.pop(oldest_key, None)
+                self._request_capture_evicted = getattr(
+                    self, '_request_capture_evicted', 0) + 1
+        else:
+            # Raw يسبق NewMessage غالبًا. لا نستبدل أول نص أو أول توقيت؛
+            # نكمّل النص فقط لو كانت اللقطة الأولى بلا نص.
+            if not snap.get('raw_text') and text:
+                snap['raw_text'] = text
+            if not snap.get('sender_id') and sid:
+                snap['sender_id'] = sid
+            if via == 'raw':
+                snap['raw_seen'] = True
+            elif via == 'new_message':
+                snap['new_message_seen'] = True
+            elif via == 'polling':
+                snap['polling_seen'] = True
+            elif via == 'reconcile':
+                snap['reconcile_seen'] = True
+            self._request_capture_dedup_total = getattr(
+                self, '_request_capture_dedup_total', 0) + 1
+        return snap
+
+    async def _dispatch_deleted_request_snapshot(
+            self, chat_id, msg_id, source_phone: str) -> bool:
+        """ينقذ طلبًا رآه Raw فقط عند وصول حذف الأصل.
+
+        هذه شبكة أمان وليست مسار الاستقبال المعتاد: لا تُطلق من Raw مباشرة
+        كي لا تسبق NewMessage الأسرع والأغنى بالبيانات. لا تستعمل
+        get_messages إطلاقًا. بعد تأمين النص محليًا، يجوز فقط حل كيانَي
+        المجموعة والمرسل بسقف نصف ثانية؛ الفشل أو قناة البث أو البوت يعني
+        عدم النشر. إعادة الفحص بعد await تمنع مزاحمة NewMessage، وdedup
+        المركزي في _handle_request_path يمنع تكرار التنبيه بين الحسابات.
+        """
+        _key = None
+        _snap = None
+        _pending_owner = False
+        try:
+            _key = (int(chat_id), int(msg_id))
+            _store = getattr(self, '_request_capture_snapshots', None)
+            _snap = _store.get(_key) if isinstance(_store, dict) else None
+            if not isinstance(_snap, dict):
+                return False
+            if (not _snap.get('raw_seen')
+                    or _snap.get('new_message_seen')
+                    or _snap.get('polling_seen')
+                    or _snap.get('reconcile_seen')
+                    or _snap.get('delete_rescue_pending')
+                    or _snap.get('delete_rescue_dispatched')):
+                return False
+            _text = str(_snap.get('raw_text') or '')
+            if not _text.strip():
+                return False
+            _sender_id = int(_snap.get('sender_id') or 0)
+            if _key[0] >= 0 or _sender_id <= 0:
+                return False
+            _cfg = getattr(self, 'config', None)
+            _out_ids = {int(getattr(_cfg, 'channel_id', 0) or 0)}
+            try:
+                _out_ids.add(int(getattr(
+                    _cfg, 'requests_target_channel', 0) or 0))
+            except (TypeError, ValueError):
+                pass
+            if _key[0] in _out_ids:
+                return False
+            _sent = getattr(self, '_request_sent', None)
+            if isinstance(_sent, dict) and _key in _sent:
+                return False
+
+            # علامة متزامنة قبل أول await: حدث حذف ثانٍ من حساب آخر لا
+            # يكرر حل الكيانات. اللقطة نفسها تبقى حتى TTL ولا تُستهلك هنا.
+            _snap['delete_rescue_pending'] = True
+            _pending_owner = True
+            _clients = getattr(self, 'user_clients', None)
+            if not isinstance(_clients, dict):
+                return False
+            _phones = [
+                str(_snap.get('source_phone') or ''),
+                str(source_phone or ''),
+                *[str(_p) for _p in _clients.keys()],
+            ]
+            _candidates = []
+            _seen_clients = set()
+            try:
+                _max_clients = max(1, int(getattr(
+                    self, '_REQUEST_CAPTURE_RESOLVE_MAX_CLIENTS', 4) or 4))
+            except (TypeError, ValueError):
+                _max_clients = 4
+            for _phone in _phones:
+                _candidate = _clients.get(_phone)
+                if _candidate is None or id(_candidate) in _seen_clients:
+                    continue
+                try:
+                    if not _candidate.is_connected():
+                        continue
+                    if not callable(getattr(_candidate, 'get_entity', None)):
+                        continue
+                    _seen_clients.add(id(_candidate))
+                    _candidates.append(_candidate)
+                    if len(_candidates) >= _max_clients:
+                        break
+                except Exception:
+                    continue
+            if not _candidates:
+                return False
+
+            # كيانات فقط، وليس الرسالة. نجرّب حتى 4 حسابات بالتوازي تحت
+            # سقف زمني إجمالي واحد: تعطّل جلسة المصدر لا يُسقط الإنقاذ إذا
+            # كانت جلسة أخرى تحمل الكيانات، ولا تتضاعف المهلة بعدد الحسابات.
+            async def _resolve_pair(_client):
+                return await asyncio.gather(
+                    _client.get_entity(_key[0]),
+                    _client.get_entity(_sender_id),
+                    return_exceptions=True)
+
+            try:
+                _resolve_timeout = max(0.05, float(getattr(
+                    self, '_REQUEST_CAPTURE_RESOLVE_TIMEOUT_S', 0.5) or 0.5))
+            except (TypeError, ValueError):
+                _resolve_timeout = 0.5
+            _resolved_all = await asyncio.wait_for(asyncio.gather(
+                *[_resolve_pair(_client) for _client in _candidates],
+                return_exceptions=True), timeout=_resolve_timeout)
+            _chat_obj = None
+            _sender_obj = None
+            for _resolved in _resolved_all:
+                if not isinstance(_resolved, (list, tuple)) \
+                        or len(_resolved) != 2:
+                    continue
+                _chat_candidate, _sender_candidate = _resolved
+                if (isinstance(_chat_candidate, BaseException)
+                        or isinstance(_sender_candidate, BaseException)
+                        or _chat_candidate is None
+                        or _sender_candidate is None):
+                    continue
+                _chat_obj = _chat_candidate
+                _sender_obj = _sender_candidate
+                break
+            if _chat_obj is None or _sender_obj is None:
+                return False
+            if bool(getattr(_chat_obj, 'broadcast', False)):
+                logging.info(
+                    f"[CAPTURE-RESCUE] skip broadcast chat_id={_key[0]} "
+                    f"msg_id={_key[1]}")
+                return False
+            # User entity في موضع chat يعني نطاقًا خاصًا، حتى مع id شاذ.
+            if (hasattr(_chat_obj, 'first_name')
+                    and not hasattr(_chat_obj, 'title')):
+                return False
+            _bot_check = getattr(self, '_sender_is_bot', None)
+            if callable(_bot_check) and _bot_check(_sender_obj):
+                logging.info(
+                    f"[CAPTURE-RESCUE] skip bot sender chat_id={_key[0]} "
+                    f"msg_id={_key[1]}")
+                return False
+
+            # NewMessage/الاستطلاع/reconcile قد تصل أثناء حل الكيانات. المسار
+            # الأغنى هو الذي يكمل، ولا تُسلب منه الرسالة بعلامة dedup من الإنقاذ.
+            if (_snap.get('new_message_seen')
+                    or _snap.get('polling_seen')
+                    or _snap.get('reconcile_seen')
+                    or _snap.get('delete_rescue_dispatched')):
+                return False
+            _shim = _CapturedRequestEventShim(_snap, _chat_obj, _sender_obj)
+            _pd = getattr(self, '_pending_request_deletes', None)
+            if not isinstance(_pd, dict):
+                _pd = self._pending_request_deletes = {}
+            # ليست كل لقطة طلبًا مقبولًا؛ الرفض قد لا يستهلك علامة الحذف.
+            # TTL + FIFO هنا يمنعان تراكم علامات Raw-only المرفوضة.
+            _now_pd = time.time()
+            for _pd_key, _pd_ts in list(_pd.items()):
+                try:
+                    if _now_pd - float(_pd_ts) > 120.0:
+                        _pd.pop(_pd_key, None)
+                except (TypeError, ValueError):
+                    _pd.pop(_pd_key, None)
+            while len(_pd) >= 1000:
+                _pd.pop(next(iter(_pd)), None)
+            _pd[_key] = _now_pd
+            _dispatch = getattr(self, '_dispatch_request_path', None)
+            if not callable(_dispatch):
+                _pd.pop(_key, None)
+                return False
+            await _dispatch(
+                _shim, _text, _key[0], _key[1],
+                str(_snap.get('source_phone') or source_phone or ''))
+            _snap['delete_rescue_dispatched'] = True
+            self._request_capture_rescue_dispatched = getattr(
+                self, '_request_capture_rescue_dispatched', 0) + 1
+            logging.info(
+                f"[CAPTURE-RESCUE] raw-only snapshot dispatched after delete "
+                f"chat_id={_key[0]} msg_id={_key[1]}")
+            return True
+        except Exception as _capture_rescue_e:
+            logging.debug(
+                f"[CAPTURE-RESCUE] skipped safely: {_capture_rescue_e}")
+            return False
+        finally:
+            # الذي يرى pending=True ويخرج لا يملك القفل؛ تنظيفه للعلامة
+            # كان سيسمح لحدث ثالث ببدء حل ثانٍ أثناء الأول.
+            if _pending_owner and isinstance(_snap, dict):
+                _snap['delete_rescue_pending'] = False
+
     async def _on_raw_new_message(self, update, source_phone: str):
-        """[PR-3] Raw MTProto hook — طبقة صفر، قبل تطبيع Telethon.
-        يكتب LRB فقط (روابط normalized) كطبقة supplementary إضافية.
-        لا يستبدل NewMessage. الفشل لا يكسر event loop (try/except شامل).
-        مبدأ: observability/exceptions هنا لا يجب أن تكسر أي شيء أبداً."""
+        """[PR-3 + CAPTURE-FIRST] طبقة صفر قبل تطبيع Telethon.
+        يأخذ لقطة نصية محلية عامة أولًا، ثم يكتب LRB عند تفعيل مسار
+        الروابط. لا يستبدل NewMessage ولا يتخذ قرار قبول هنا. الفشل لا
+        يكسر event loop (try/except شامل)، ولا Telegram/DB قبل اللقطة."""
         try:
             msg = getattr(update, 'message', None)
             if msg is None:
                 return
             text = getattr(msg, 'message', '') or ''
-            if not text:
-                return
             mid = getattr(msg, 'id', 0)
             if not mid:
                 return
@@ -6802,12 +7165,30 @@ class Monitor:
             if chat_id is None:
                 return  # نوع غير مدعوم — تجاهل بهدوء
             # [PRIVATE-CHAT-BLOCK-v4.4.11] المحادثات الخاصة خارج النطاق
-            # (لا كتابة LRB لها حتى لو أُعيد تشغيل مهمة الروابط مستقبلًا).
+            # (لا لقطة ولا LRB لها). هذا حارس نطاق وليس فلترة محتوى.
             try:
                 if int(chat_id) > 0:
                     return
+                _cfg = getattr(self, 'config', None)
+                _out_ids = {int(getattr(_cfg, 'channel_id', 0) or 0)}
+                _req_out = getattr(_cfg, 'requests_target_channel', 0)
+                try:
+                    _out_ids.add(int(_req_out or 0))
+                except (TypeError, ValueError):
+                    pass  # @username لا يقابله chat_id رقمي في Raw
+                if int(chat_id) in _out_ids:
+                    return
             except (TypeError, ValueError):
                 pass
+            # === CAPTURE FIRST: أول عملية على المحتوى داخل نطاق المجموعات ===
+            # حتى «.» والرسائل بلا نص تُسجّل رؤيتها محليًا. لا فلترة، لا
+            # استخراج روابط، لا DB ولا Telegram API قبل هذه اللقطة.
+            _capture_fn = getattr(self, '_capture_request_snapshot_sync', None)
+            if callable(_capture_fn):
+                _from_id = getattr(msg, 'from_id', None)
+                _raw_sender_id = getattr(_from_id, 'user_id', 0) or 0
+                _capture_fn(text, chat_id, mid, source_phone,
+                            sender_id=_raw_sender_id, via='raw')
             # استخراج الروابط (regex نقي) + كتابة LRB
             # [FIX-FAST-CAPTURE] pre-write تزامني إلى _link_ring dict قبل أي
             # await — يُغلق نافذة السباق: أي حذف يصل بعد هذه النقطة يجد
@@ -7228,6 +7609,48 @@ class Monitor:
                 self.source_registry.release_load(reader)
             logging.debug(f"[RECONCILE] no available reader for chat={chat_id}")
             return
+
+        def _capture_reconciled_page(page) -> None:
+            """لقطة أولًا لكل ما يعيده reconcile، قبل أي فلتر أو await."""
+            try:
+                _cid = int(chat_id)
+                if _cid >= 0:
+                    return
+                _cfg = getattr(self, 'config', None)
+                _out_ids = {int(getattr(_cfg, 'channel_id', 0) or 0)}
+                try:
+                    _out_ids.add(int(getattr(
+                        _cfg, 'requests_target_channel', 0) or 0))
+                except (TypeError, ValueError):
+                    pass
+                if _cid in _out_ids:
+                    return
+            except (TypeError, ValueError):
+                return
+            _capture_fn = getattr(self, '_capture_request_snapshot_sync', None)
+            if not callable(_capture_fn):
+                return
+            for _msg in list(page or []):
+                if not _msg or not getattr(_msg, 'id', 0):
+                    continue
+                try:
+                    _capture_fn(
+                        getattr(_msg, 'raw_text', None)
+                        or getattr(_msg, 'message', '') or '',
+                        _cid, _msg.id, reader,
+                        sender_id=getattr(_msg, 'sender_id', 0) or 0,
+                        via='reconcile')
+                except Exception:
+                    pass
+
+        def _purge_reconciled_snapshot(msg) -> None:
+            try:
+                _store = getattr(self, '_request_capture_snapshots', None)
+                if isinstance(_store, dict):
+                    _store.pop((int(chat_id), int(msg.id)), None)
+            except Exception:
+                pass
+
         try:
             # [v4.4.0 BANDWIDTH] سقف قابل للضبط — افتراضي 15 (كان 50)
             try:
@@ -7235,14 +7658,61 @@ class Monitor:
             except (ValueError, TypeError):
                 _reconcile_limit = 15
             messages = await client.get_messages(chat_id, limit=_reconcile_limit)
+            # Capture First: الرسائل الأخوات الفائتة تُؤمَّن قبل فحص
+            # النص/البوت/cache. لا يعني ذلك إعادة جلب الرسالة المحذوفة نفسها.
+            _capture_reconciled_page(messages)
+
+            # metadata مرة واحدة لكل دفعة، وليست لكل رسالة. نستخدم chat
+            # المخزن في الرسائل أولًا؛ get_entity للكيان فقط fallback محدود.
+            # إن تعذر فلا نشر من reconcile، بينما مسار الروابط القديم يكمل.
+            _request_chat_info = None
+            _request_dispatch = getattr(self, '_dispatch_request_path', None)
+            if callable(_request_dispatch) and messages:
+                _chat_entity = None
+                for _m_chat in messages:
+                    try:
+                        _chat_entity = getattr(_m_chat, 'chat', None)
+                    except Exception:
+                        _chat_entity = None
+                    if _chat_entity is not None:
+                        break
+                if _chat_entity is None:
+                    try:
+                        _get_chat_entity = getattr(client, 'get_entity', None)
+                        if callable(_get_chat_entity):
+                            _chat_entity = await asyncio.wait_for(
+                                _get_chat_entity(chat_id), timeout=0.5)
+                    except Exception:
+                        _chat_entity = None
+                if _chat_entity is not None:
+                    _is_user_chat = (
+                        hasattr(_chat_entity, 'first_name')
+                        and not hasattr(_chat_entity, 'title'))
+                    if not _is_user_chat:
+                        _request_chat_info = {
+                            'chat_title': str(getattr(
+                                _chat_entity, 'title', '') or f'chat_{chat_id}'),
+                            'username': str(getattr(
+                                _chat_entity, 'username', '') or ''),
+                            'link_type': (
+                                'channel' if bool(getattr(
+                                    _chat_entity, 'broadcast', False))
+                                else 'group'),
+                        }
             recovered = 0
             for msg in messages:
-                if not msg or not msg.raw_text or msg.out:
+                if not msg:
+                    continue
+                if msg.out:
+                    _purge_reconciled_snapshot(msg)
+                    continue
+                if not msg.raw_text:
                     continue
                 # [BOT-FILTER] تجاهل رسائل البوتات (لا نسحب روابط/طلبات من أي بوت)
                 # [DEFENSIVE] getattr دفاعي: لو namespace اختبارات بلا الميثود → تخطّى بأمان
                 _bot_check = getattr(self, '_sender_is_bot', None)
                 if callable(_bot_check) and _bot_check(getattr(msg, 'sender', None)):
+                    _purge_reconciled_snapshot(msg)
                     logging.info(
                         f"[BOT-FILTER] ignored bot message (reconcile) "
                         f"chat_id={chat_id} msg_id={msg.id} source={reader}"
@@ -7281,6 +7751,41 @@ class Monitor:
                         # 'pending' state and hide the row from journal_recovery
                         # (journal_pending_older_than filters state='pending').
                         continue
+
+                # === [CAPTURE-FIRST] reconcile يعيد الطلبات أيضًا ===
+                # سابقًا كان لا-links يعني نهاية الرسالة ثم ترتفع علامة
+                # polling، فيضيع طلب بلا رابط للأبد. اللقطة مؤمّنة أعلاه؛
+                # هنا نفس قواعد الطلبات وdedup مع حارس تاريخ وقناة البث.
+                if _request_chat_info is not None and callable(_request_dispatch):
+                    _reconcile_fresh = True
+                    _reconcile_dt = getattr(msg, 'date', None)
+                    if _reconcile_dt is not None:
+                        try:
+                            _reconcile_naive = _reconcile_dt.replace(tzinfo=None) \
+                                if getattr(_reconcile_dt, 'tzinfo', None) is not None \
+                                else _reconcile_dt
+                            if (datetime.utcnow() - _reconcile_naive
+                                    ).total_seconds() > 900.0:
+                                _reconcile_fresh = False
+                        except Exception:
+                            _reconcile_fresh = True
+                    if not _reconcile_fresh:
+                        self._request_reconcile_stale_skipped = getattr(
+                            self, '_request_reconcile_stale_skipped', 0) + 1
+                    else:
+                        try:
+                            _reconcile_shim = _PollingEventShim(
+                                msg, _request_chat_info, via='reconcile')
+                            await _request_dispatch(
+                                _reconcile_shim, msg.raw_text,
+                                chat_id, msg.id, reader)
+                            self._request_reconcile_dispatched = getattr(
+                                self, '_request_reconcile_dispatched', 0) + 1
+                        except Exception as _reconcile_req_e:
+                            logging.debug(
+                                f"[RECONCILE] request dispatch non-fatal: "
+                                f"{_reconcile_req_e}")
+
                 # [LINK-TASK-KILL] المهمة متوقفة → لا استخراج (delete-rescue صامت).
                 links = LinkNormalizer.extract_links(msg.raw_text) \
                     if _link_task_enabled(self) else []
@@ -9313,7 +9818,29 @@ class Monitor:
                 )
                 return
 
+            # === CAPTURE FIRST: اللقطة العامة قبل فحص المحتوى أو المرسل ===
+            # نصل هنا بعد حارس النطاق فقط (لا خاص ولا قناة إخراج) وقبل أي
+            # await. لو سبقنا Raw فهو يحتفظ بأول توقيت ونص؛ ولو سبق
+            # NewMessage فهذه اللقطة هي المرجع. لا قرار قبول/رفض هنا.
+            _capture_fn = getattr(self, '_capture_request_snapshot_sync', None)
+            _capture_snapshot = None
+            if callable(_capture_fn):
+                _capture_snapshot = _capture_fn(
+                    raw_text, chat_id, event.id, source_phone,
+                    sender_id=getattr(event, 'sender_id', 0) or 0,
+                    via='new_message')
+                if _capture_snapshot:
+                    if not raw_text and _capture_snapshot.get('raw_text'):
+                        raw_text = _capture_snapshot['raw_text']
+                    try:
+                        event._capture_first_at = float(
+                            _capture_snapshot.get('captured_at') or 0)
+                    except Exception:
+                        pass
+
             # === [BOT-FILTER] لا نسحب أي رابط أو طلب من أي بوت كان ===
+            # اللقطة المؤقتة قد تسبق معرفة نوع المرسل، لكنها تُزال هنا؛
+            # لا فلترة طلبات ولا نشر ولا توجيه لرسائل البوتات.
             # فحص المُرسِل BEFORE أي استخراج روابط أو مسار طلبات. لو بوت:
             #  - لا نكتب LRB (لا snapshot للروابط)
             #  - لا نكتب _msg_cache (لا PRE-CACHE)
@@ -9333,6 +9860,10 @@ class Monitor:
                 if _bot_check(_bot_sender):
                     try:
                         _bk = (int(chat_id), int(event.id))
+                        _capture_store = getattr(
+                            self, '_request_capture_snapshots', None)
+                        if isinstance(_capture_store, dict):
+                            _capture_store.pop(_bk, None)
                         if _bk in self._link_ring:
                             self._link_ring.pop(_bk, None)
                             _bts = getattr(self, '_link_ring_ts', None)
@@ -9912,8 +10443,17 @@ class Monitor:
                 pass  # metrics لا يوقف المسار
             return
 
-        # [FAST-REQUEST] قياس زمن المسار (للتحقق الحي من السرعة في السجلات)
-        _req_t0 = time.time()
+        # [FAST-REQUEST] القياس يبدأ من أول لقطة Raw/NewMessage، لا من منتصف
+        # المعالجة. بذلك elapsed يشمل الفحوصات المبكرة والتسجيل والفلترة
+        # وحلّ ما قبل النشر (لو وُجد)، ويصبح قياسًا صادقًا لزمن Capture→Send.
+        _req_t0 = float(getattr(event, '_capture_first_at', 0) or 0)
+        if _req_t0 <= 0:
+            _cap_store = getattr(self, '_request_capture_snapshots', None)
+            _cap_snap = _cap_store.get((int(chat_id), int(msg_id))) \
+                if isinstance(_cap_store, dict) else None
+            _req_t0 = float((_cap_snap or {}).get('captured_at', 0) or 0)
+        if _req_t0 <= 0:
+            _req_t0 = time.time()
         # [PENDING-DELETE] الطلب قيد المعالجة من هذه اللحظة (قبل القرار):
         # أي حذف يصل قبل تسجيل التنبيه (بوتات الحماية تحذف خلال أجزاء
         # الثانية بينما المعالجة تستغرق ~0.3-0.7s) → يُدوَّن في
@@ -10124,6 +10664,20 @@ class Monitor:
                 f"chat_id={chat_id} msg_id={msg_id} "
                 f"(rescued_total={self._request_net_rescued})"
             )
+        if getattr(event, '_via_capture_rescue', False):
+            self._request_capture_rescued = getattr(
+                self, '_request_capture_rescued', 0) + 1
+            logging.info(
+                f"[CAPTURE-RESCUE] accepted from local raw-only snapshot "
+                f"chat_id={chat_id} msg_id={msg_id} "
+                f"(accepted_total={self._request_capture_rescued})")
+        if getattr(event, '_via_reconcile_net', False):
+            self._request_reconcile_rescued = getattr(
+                self, '_request_reconcile_rescued', 0) + 1
+            logging.info(
+                f"[RECONCILE] accepted missed request from local snapshot "
+                f"chat_id={chat_id} msg_id={msg_id} "
+                f"(accepted_total={self._request_reconcile_rescued})")
 
         # === [TURBO-RADAR-v4.5.10] قبول = هذه المجموعة تُنتج طلبات فعلًا ===
         # طلب المُشغّل (2026-11-22): «ابي بنفس الثانية». التشخيص الحي: الحدث
@@ -10161,20 +10715,17 @@ class Monitor:
         except Exception:
             sender_id = 0
 
-        # [FAST-REQUEST] أقصى سرعة مسموح بها من تلجرام (طلب المُشغّل
-        # 2026-09-06): كل طبقات حلّ المرسل + بذرة الجسر بالتوازي.
-        # كانت تسلسلية: get_sender(≤4s) → capture get_entity(≤4s) →
-        # حسابان آخران(≤6s) → بذرة الجسر → استخراج ≈1-2s نموذجيًا
-        # (أسوأ 13s+). الآن: (أ) البذرة تُطلق فور القبول (تسابق الحذف)،
-        # (ب) get_sender + get_entity من حساب الالتقاط معًا (gather)،
-        # (ج) الطبقات البطيئة (حسابات أخرى/استخراج البذرة) انتقلت لما
-        # بعد الإرسال. النتيجة: التنبيه يصل القناة خلال ~0.3-0.7s من
-        # استلام الحدث (الأرضية الفعلية: قرارات محلية 0ms + جولة API
-        # واحدة للحل + جولة إرسال واحدة).
-        # [DM-FIX-v4.3.5] يبقى العقد نفسه: username حقيقي → سطر المرسل
-        # يحمله + الزر https://t.me/<username> (يعمل في كل العملاء).
-        sender_obj = None
-        _resolve_via = ''
+        # [CAPTURE-FIRST-FAST-PUBLISH] عند وجود الكيان المخزّن داخل الحدث
+        # لا get_sender ولا get_entity ولا أي جولة Telegram أخرى قبل أول
+        # نشر؛ ترقية username/الذكر/الجسر قائمة بعد النشر كما كانت. هذا
+        # يزيل انتظارًا قد يصل إلى 2.5s لكل طبقة من المسار الحرج الطبيعي.
+        # فحوصات الحظر والتجاهل والتكرار تبقى فعالة على بيانات الحدث
+        # المحلية، ولا نعيد جلب الرسالة الأصلية إطلاقًا.
+        try:
+            sender_obj = getattr(event, 'sender', None)
+        except Exception:
+            sender_obj = None
+        _resolve_via = 'event_cache' if sender_obj is not None else 'none'
         _seed_task = None
         # (أ) بذرة الجسر فورًا: بلا username في min-entity → الجسر قد
         # يفيد (يسبق الحذف). username توفر لاحقًا؟ cleanup يمسح النسخة
@@ -10210,70 +10761,29 @@ class Monitor:
                 except Exception:
                     _seed_task = None
 
-        # (ب) طبقتا الحل بالتوازي: get_sender (API من الحدث) + كيان
-        # كامل من حساب الالتقاط (get_entity — يعمل حتى بعد حذف الرسالة:
-        # الكيان مستقل عن الرسالة).
-        async def _fr_get_sender():
+        # بيانات المرسل المتاحة محليًا تكفي لبناء التنبيه الأول. الحالة
+        # الطبيعية (event.sender موجود) لا تحتوي أي انتظار شبكي هنا.
+        # fallback استثنائي للحماية فقط: إذا كان الكيان المحلي مفقودًا تمامًا
+        # وكان الحدث يوفر get_sender، نمنحه سقفًا قصيرًا كي لا يتجاوز مرسل
+        # محظور/متجاهَل بسبب غياب metadata. فشل/بطء الـfallback لا يمنع
+        # النشر من اللقطة النصية، ولا يعيد جلب الرسالة الأصلية.
+        if sender_obj is None:
             try:
                 _gs = getattr(event, 'get_sender', None)
                 if callable(_gs):
-                    # wait_for: حساب بطيء لا يعطّل الإرسال
-                    return await asyncio.wait_for(_gs(), timeout=2.5)
-            except Exception:
-                return None
-            return None
-
-        async def _fr_capture_entity():
-            try:
-                if sender_id <= 0:
-                    return None
-                _capc = (getattr(self, 'user_clients', None) or {}).get(
-                    source_phone)
-                if _capc is None or not getattr(
-                        _capc, 'is_connected', lambda: False)():
-                    return None
-                from telethon.tl.types import PeerUser as _FrPeerUser
-                return await asyncio.wait_for(
-                    _capc.get_entity(_FrPeerUser(int(sender_id))),
-                    timeout=2.5)
-            except Exception:
-                return None
-
-        _g_sender, _g_capture = await asyncio.gather(
-            _fr_get_sender(), _fr_capture_entity())
-        # (ج) اختر الأفضل: get_sender أولًا (يحمل الاسم/الكيان من
-        # الحدث نفسه)؛ ترقية كيان الالتقاط لو حمل username وذاك لم يحمله.
-        if _g_sender is not None:
-            sender_obj = _g_sender
-            _resolve_via = 'get_sender'
-        if sender_obj is None:
-            # fallback 1: الخاصية التزامنية (min-entity أفضل من لا شيء)
-            try:
-                sender_obj = getattr(event, 'sender', None)
-                if sender_obj is not None:
-                    _resolve_via = 'sync_attr'
+                    sender_obj = await asyncio.wait_for(_gs(), timeout=0.5)
+                    if sender_obj is not None:
+                        _resolve_via = 'fallback_get_sender'
             except Exception:
                 sender_obj = None
-        if (sender_id > 0 and _g_capture is not None
-                and getattr(_g_capture, 'username', None)
-                and not getattr(sender_obj, 'username', None)):
-            sender_obj = _g_capture
-            _resolve_via = f'capture_client:{source_phone}'
-        elif sender_obj is None and _g_capture is not None:
-            sender_obj = _g_capture
-            _resolve_via = f'capture_client:{source_phone}'
-        # [v4.3.9→FAST] fallback «حسابات التقاط أخرى» غادر مسار ما قبل
-        # الإرسال (كان يكلف حتى 6s تسلسلية في أسوأ حالة) — تغطية username
-        # البديلة صارت مسؤولية ما بعد الإرسال: ترقية البذرة + ENTITY-RESCUE
-        # (كلاهما يعمل حتى بعد الحذف — الكيان مستقل عن الرسالة).
-        # [v4.3.9] سجل تشخيصي INFO: يوثّق الطبقة التي حُلّ بها المرسل
-        # وهل وُجد username — لتشخيص بلاغات «بلا يوزر» من السجلات مباشرة
-        # بدل التخمين (لا يظهر في القناة — سجل فقط).
+                _resolve_via = 'snapshot_only'
+        # _entity_rescue_edit_alert ومسارات البذرة تتولى الإثراء بعد
+        # تسجيل التنبيه. الحالات المحلية لا تدفع كلفة هذا الـfallback.
         try:
             logging.info(
                 f"[REQUEST-PATH] sender resolve id={sender_id} "
                 f"username={'yes' if getattr(sender_obj, 'username', None) else 'NO'} "
-                f"via={_resolve_via or 'none'} chat_id={chat_id} msg_id={msg_id}"
+                f"via={_resolve_via} chat_id={chat_id} msg_id={msg_id}"
             )
         except Exception:
             pass
@@ -10290,11 +10800,10 @@ class Monitor:
         except Exception:
             pass
 
-        # === [SENDER-BLOCK-v4.4.10 + SENDER-REPEAT] الفحص الحاسم بعد حلّ المرسل ===
+        # === [SENDER-BLOCK + SENDER-REPEAT] الفحص على الكيان المتاح ===
         # (1) الحظر: يوزرنيم المرسل في قائمة الحظر → تخطٍ قاطع حتى لو
-        #     كان الطلب حقيقيًا (أمر المُشغّل الحرفي). هذا الفحص حاسم:
-        #     يلتقط من لم يحملهم الفحص المبكر (الكيان حُلّ للتو عبر
-        #     get_sender / get_entity من حساب الالتقاط).
+        #     كان الطلب حقيقيًا. يقرأ الكيان المحلي مباشرة، أو نتيجة
+        #     fallback القصير فقط عندما يكون الكيان المحلي مفقودًا تمامًا.
         # (2) التكرار: نفس المرسل أعاد نفس النص خلال نافذة 12 ساعة →
         #     تنبيه واحد فقط. مفتاح مستقل عن المحتوى العام: (المُرسل ×
         #     بصمة النص) — نص مختلف من نفس المرسل يمرّ عاديًا.
@@ -10314,6 +10823,30 @@ class Monitor:
                 except Exception:
                     pass  # بذرة متأخرة/فاشلة — غير قاتل
 
+        # [BOT-FILTER-DEFENSE-IN-DEPTH] الفحص المبكر قد يرى sender=None
+        # ثم يكشف fallback أن المرسل بوت. القرار الحاسم يكون على الكيان
+        # المحلي/المحلول نفسه قبل الحظر والتكرار والنشر، لكل مدخل: حي،
+        # استطلاع، reconcile، ولقطة Raw-only. لا إعادة جلب للرسالة هنا.
+        _resolved_bot_check = getattr(self, '_sender_is_bot', None)
+        if (sender_obj is not None and callable(_resolved_bot_check)
+                and _resolved_bot_check(sender_obj)):
+            try:
+                _bot_key = (int(chat_id), int(msg_id))
+                _bot_store = getattr(self, '_request_capture_snapshots', None)
+                if isinstance(_bot_store, dict):
+                    _bot_store.pop(_bot_key, None)
+            except Exception:
+                pass
+            logging.info(
+                f"[REQUEST-PATH] REJECT reason=sender_bot_after_resolve "
+                f"chat_id={chat_id} msg_id={msg_id}")
+            try:
+                await self.metrics.record_skip('request_sender_bot')
+            except Exception:
+                pass
+            await _abort_after_seeds('sender-bot')
+            return
+
         _uname_norm = _sender_username_normalized(sender_obj)
         if _uname_norm and _uname_norm in BLOCKED_SENDER_USERNAMES:
             logging.info(
@@ -10327,8 +10860,8 @@ class Monitor:
             await _abort_after_seeds('sender-blocked')
             return
 
-        # [IGNORE-BY-REPLY] الفحص الحاسم بعد حلّ المرسل عبر API — يلتقط
-        # username ظهر فقط في الكيان الكامل (المبكر قرأ الكيان المخبّأ).
+        # [IGNORE-BY-REPLY] فحص ثانٍ على الكيان المتاح — يلتقط username
+        # ظهر في الكيان المحلي أو في fallback غياب الكيان.
         _ig_store2 = getattr(self, 'ignore_store', None)
         if _ig_store2 is not None:
             try:
@@ -10544,7 +11077,7 @@ class Monitor:
         alert += f'🔗 <a href="{safe_link}">عرض الرسالة الأصلية</a>'
 
         # --- [DM-FIX-v4.3.8] زر «مراسلة» — استراتيجية مبسطة ---
-        #   - مع username (بعد الحل الكامل عبر API) → https://t.me/<username>
+        #   - مع username متاح محليًا أو عبر fallback → https://t.me/<username>
         #     زر رسمي يعمل في كل العملاء دون استثناء.
         #   - بلا username → text-mention داخل التنبيه نفسه (اسم المرسل
         #     رابط قابل للنقر tg://user?id=) — مسار التواصل الوحيد.
@@ -13942,6 +14475,18 @@ class Monitor:
                             _aud_d(chat_id, deleted_msg_id)
                     except Exception:
                         pass
+                    # === [CAPTURE-FIRST] Raw وصل وNewMessage لم يصل ===
+                    # اللقطة النصية مؤمّنة أصلًا. هذا fallback لا يعيد جلب
+                    # الأصل؛ يتحقق من المجموعة/المرسل ثم يدخل نفس فلتر
+                    # القواعد وdedup. الفشل الآمن يكمل مسارات الإنقاذ الأخرى.
+                    try:
+                        _cap_rescue = getattr(
+                            self, '_dispatch_deleted_request_snapshot', None)
+                        if callable(_cap_rescue):
+                            await _cap_rescue(
+                                chat_id, deleted_msg_id, source_phone)
+                    except Exception:
+                        pass
                     # === [REQ-DELETED-MARK-v4.4.6] طلب مُنشر في قناة الطلبات؟ ===
                     # علّم تنبيهه فورًا (⚠️ + توجيه التواصل) قبل أي منطق
                     # إنقاذ: رسالة الطلب نصية بلا روابط غالبًا، ومسارات
@@ -14048,6 +14593,50 @@ class Monitor:
                     # رغم أن HELP text للميتريك يدّعي تغطية cache.
                     if cached_msg is not None and rescue_source is None:
                         rescue_source = 'cache'
+
+                    # === [CAPTURE-FIRST] لقطة الطلبات مصدر محلي مستقل ===
+                    # لو Raw وحده وصل، لا نعلن DELETE-MISS ولا نحاول
+                    # get_messages لإعادة جلب الأصل المحذوف. نستعمل نسخة
+                    # الحدث نفسها؛ مسار الطلبات أُطلق أعلاه ببواباته الآمنة،
+                    # ومسار الروابط القديم يكمل من النص المحلي عند تفعيله.
+                    if not cached_msg:
+                        try:
+                            _cap_store = getattr(
+                                self, '_request_capture_snapshots', None)
+                            _cap_hit = None
+                            if isinstance(_cap_store, dict):
+                                if chat_id is not None:
+                                    _cap_hit = _cap_store.get(
+                                        (int(chat_id), int(deleted_msg_id)))
+                                else:
+                                    for _cap_key, _cap_val in list(
+                                            _cap_store.items()):
+                                        if _cap_key[1] == int(deleted_msg_id):
+                                            _cap_hit = _cap_val
+                                            break
+                            if _cap_hit and _cap_hit.get('raw_text'):
+                                cached_msg = {
+                                    'raw_text': _cap_hit.get('raw_text') or '',
+                                    'source_phone': (
+                                        _cap_hit.get('source_phone')
+                                        or source_phone),
+                                    'received_at': (
+                                        _cap_hit.get('received_at')
+                                        or _cap_hit.get('captured_at')
+                                        or time.time()),
+                                    'chat_id': _cap_hit.get('chat_id', chat_id),
+                                    'msg_id': deleted_msg_id,
+                                    'sender_id': _cap_hit.get('sender_id') or 0,
+                                    'chat_title': '', 'chat_username': '',
+                                    'chat_link_type': 'group',
+                                    'sender_name': 'Unknown',
+                                    'processed': False,
+                                    'via_capture_first': True,
+                                }
+                                rescue_source = 'request_capture'
+                        except Exception:
+                            cached_msg = None
+                            rescue_source = None
 
                     # === المصدر 3: message_journal (durable — يصمد بعد restart/TTL) ===
                     if not cached_msg and self._journal_enabled():
@@ -14255,6 +14844,24 @@ class Monitor:
                         self._msg_cache.pop(key, None)
                 if expired_keys:
                     logging.debug(f"[CACHE] cleaned {len(expired_keys)} expired messages (size={len(self._msg_cache)})")
+                # [CAPTURE-FIRST] اللقطات المرفوضة/المنسية لا تتراكم: TTL
+                # قصير + السقف المتزامن في _capture_request_snapshot_sync.
+                # الحذف هنا للنسخة المحلية فقط، لا لأي رسالة في Telegram.
+                _cap_store = getattr(self, '_request_capture_snapshots', None)
+                if isinstance(_cap_store, dict) and _cap_store:
+                    _cap_ttl = float(getattr(
+                        self, '_REQUEST_CAPTURE_TTL_S', 120) or 120)
+                    _cap_expired = [
+                        k for k, v in list(_cap_store.items())
+                        if now - float((v or {}).get('captured_at', 0) or 0)
+                        > _cap_ttl
+                    ]
+                    for _cap_key in _cap_expired:
+                        _cap_store.pop(_cap_key, None)
+                    if _cap_expired:
+                        logging.debug(
+                            f"[CAPTURE-FIRST] TTL-evicted {len(_cap_expired)} "
+                            f"snapshot(s) (size={len(_cap_store)})")
                 # [PR-LRB-TTL] شغّل LRB eviction الدوري — سابقًا كان
                 # _link_ring_evict معرّفًا لكن لا أحد يستدعيه (dead code path).
                 # الآن نُشغّله هنا كل 30s ليطرده entries المنتهية بالـTTL فعليًا.
@@ -14477,6 +15084,55 @@ class Monitor:
         if _db_wm > last_msg_id:
             last_msg_id = _db_wm
 
+        def _capture_polled_page(page) -> None:
+            """انسخ كل صفحة فور وصولها، قبل أي await أو فلترة محتوى.
+
+            الاستطلاع ليس بديلًا عن الحدث الحي ولا يستطيع إنقاذ ما حُذف قبل
+            get_messages؛ لكن ما أعاده get_messages يصبح لقطة محلية أولًا،
+            بما فيه «.» والرسائل بلا نص ورسائل البوتات. القرار يأتي لاحقًا.
+            """
+            try:
+                if str(chat.get('link_type') or 'group').lower() != 'group':
+                    return
+                _cid = int(chat_id)
+                if _cid >= 0:
+                    return
+                _cfg = getattr(self, 'config', None)
+                _out_ids = {int(getattr(_cfg, 'channel_id', 0) or 0)}
+                try:
+                    _out_ids.add(int(getattr(
+                        _cfg, 'requests_target_channel', 0) or 0))
+                except (TypeError, ValueError):
+                    pass  # @username لا يقابله chat_id رقمي هنا
+                if _cid in _out_ids:
+                    return
+            except (TypeError, ValueError):
+                return
+            _capture_fn = getattr(self, '_capture_request_snapshot_sync', None)
+            if not callable(_capture_fn):
+                return
+            for _msg in list(page or []):
+                if not _msg or not getattr(_msg, 'id', 0):
+                    continue
+                try:
+                    _capture_fn(
+                        getattr(_msg, 'raw_text', None)
+                        or getattr(_msg, 'message', '') or '',
+                        _cid, _msg.id, phone,
+                        sender_id=getattr(_msg, 'sender_id', 0) or 0,
+                        via='polling')
+                except Exception:
+                    pass  # رسالة واحدة لا تمنع لقطات بقية الصفحة
+
+        def _purge_polled_snapshot(msg) -> None:
+            """يطابق عقد NewMessage: بعد معرفة بوت/رسالة صادرة تُزال لقطته."""
+            try:
+                _store = getattr(self, '_request_capture_snapshots', None)
+                if isinstance(_store, dict):
+                    _store.pop((int(chat_id), int(msg.id)), None)
+            except Exception:
+                pass
+
         try:
             # اسحب الرسائل الجديدة (id > last_msg_id) — [SPEED-v4.3.4]
             # limit قابلة للضبط (default 10) + min_id=last_msg_id = كفاءة عالية
@@ -14485,6 +15141,9 @@ class Monitor:
             messages = await client.get_messages(
                 chat_id, limit=_pf_limit, min_id=last_msg_id
             )
+            # CAPTURE FIRST: قبل فحص العدد/النص/المرسل وقبل تحديث علامة
+            # الماء أو أي DB await. النص صار داخل ذاكرة البوت الآن.
+            _capture_polled_page(messages)
             if not messages:
                 return  # ما فيه جديد
 
@@ -14507,6 +15166,8 @@ class Monitor:
                         min_id=last_msg_id, max_id=_rn_floor)
                 except Exception:
                     break
+                # كل صفحة لاحقة تُنسخ فور وصولها أيضًا، قبل الصفحة التالية.
+                _capture_polled_page(_rn_more)
                 if not _rn_more:
                     break
                 messages = list(messages) + [m for m in _rn_more if m]
@@ -14536,13 +15197,15 @@ class Monitor:
             for msg in messages:
                 if not msg or not msg.raw_text:
                     continue
-                # تجاهل رسائل البوت نفسه
+                # تجاهل رسائل البوت نفسه — اللقطة سبقت الفلتر ثم تُطهّر.
                 if msg.out:
+                    _purge_polled_snapshot(msg)
                     continue
                 # [BOT-FILTER] تجاهل رسائل البوتات (لا نسحب روابط/طلبات من أي بوت)
                 # [DEFENSIVE] getattr دفاعي: لو namespace اختبارات بلا الميثود → تخطّى بأمان
                 _bot_check = getattr(self, '_sender_is_bot', None)
                 if callable(_bot_check) and _bot_check(getattr(msg, 'sender', None)):
+                    _purge_polled_snapshot(msg)
                     logging.info(
                         f"[BOT-FILTER] ignored bot message (polling) "
                         f"chat_id={chat_id} msg_id={msg.id} source={phone}"
@@ -16107,10 +16770,10 @@ class Monitor:
                 monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
                 joiners = [w for w in watchers if w.get('role') == 'joiner']
                 backups = [w for w in watchers if w.get('role') == 'backup']
-                connected_count = sum(1 for c in self.user_clients.values() if c and c.is_connected())
+                connected_count = self._ready_user_count()
                 disconnected = [w['phone'] for w in watchers
-                                if not self.user_clients.get(w['phone']) or
-                                not self.user_clients.get(w['phone']).is_connected()]
+                                if not self._is_user_ready(
+                                    w['phone'], self.user_clients.get(w['phone']))]
 
                 # join_paused state
                 pause_state = "⏸️ متوقف" if self._join_paused else "▶️ نشط"
@@ -16380,7 +17043,7 @@ class Monitor:
 
                     # 2. عدد الحسابات التي تم تشغيلها فعلياً
                     started_count = len(self.user_clients)
-                    connected_count = sum(1 for c in self.user_clients.values() if c and c.is_connected())
+                    connected_count = self._ready_user_count()
 
                     # 3. اعرض كل حساب ورقمه ودوره
                     logging.info(f"[VERIFY] ═══════════════════════════════════════")
@@ -16399,7 +17062,7 @@ class Monitor:
                         ph = w.get('phone', '?')
                         rl = w.get('role', 'monitor')
                         conn = self.user_clients.get(ph)
-                        conn_str = "✅ connected" if (conn and conn.is_connected()) else "❌ not connected"
+                        conn_str = "✅ connected" if self._is_user_ready(ph, conn) else "❌ not connected"
                         logging.info(f"[VERIFY]   → {ph} | role={rl} | {conn_str}")
                     logging.info(f"[VERIFY] ═══════════════════════════════════════")
 
@@ -16425,7 +17088,7 @@ class Monitor:
                         ph = w.get('phone', '?')
                         rl = w.get('role', 'monitor')
                         conn = self.user_clients.get(ph)
-                        icon = "✅" if (conn and conn.is_connected()) else "❌"
+                        icon = "✅" if self._is_user_ready(ph, conn) else "❌"
                         lines.append(f"   {icon} {ph} (role={rl})")
                     lines.append("")
                     lines.append("🗄️ SQLite tables:")
@@ -16903,7 +17566,7 @@ class Monitor:
                 connected = 0
                 total = len(self.user_clients)
                 for ph, cl in self.user_clients.items():
-                    if cl and cl.is_connected():
+                    if self._is_user_ready(ph, cl):
                         connected += 1
                 audit_lines.append(f"  Accounts: {connected}/{total} connected")
 
@@ -17010,7 +17673,7 @@ class Monitor:
                     lines.append("")
 
                     # 6. Connected accounts
-                    connected = sum(1 for c in self.user_clients.values() if c and c.is_connected())
+                    connected = self._ready_user_count()
                     total = len(self.user_clients)
                     lines.append(f"🤖 Telegram:")
                     lines.append(f"  accounts={connected}/{total} connected")
@@ -17308,8 +17971,12 @@ class Monitor:
               يستحق العلم الفوري — فقدان تغطية التقاط حقيقية).
         DM يبقى مرة واحدة لكل هاتف لكل جلسة (خصم _alerted_terminal_phones).
         """
+        _account_id_fn = getattr(self, '_account_log_id', None)
+        account_id = (_account_id_fn(phone) if callable(_account_id_fn)
+                      else 'acct_unavailable')
         logging.error(
-            f"[ACCOUNT] {phone} STATUS=FAILED\n"
+            f"[ACCOUNT] {account_id} STATUS=FAILED\n"
+            f"[ACCOUNT] account={account_id}\n"
             f"[ACCOUNT] reason={reason}\n"
             f"[ACCOUNT] action=re-login or session_string update required"
             + (f"\n[ACCOUNT] detail={detail}" if detail else "")
@@ -17318,13 +17985,13 @@ class Monitor:
         if str(role or 'monitor') == 'joiner' and not getattr(
                 self.config, 'joiner_fleet_alerts_enabled', False):
             logging.info(
-                f"[ACCOUNT] {phone} terminal DM SKIPPED — joiner + "
+                f"[ACCOUNT] {account_id} terminal DM SKIPPED — joiner + "
                 f"fleet alerts off (link task permanently disabled)")
             return
         # (2) ميت منذ الإقلاع — لا انتقال حقيقي → لا DM
         if phone not in self._connected_once_phones:
             logging.info(
-                f"[ACCOUNT] {phone} terminal DM SKIPPED — dead-at-boot "
+                f"[ACCOUNT] {account_id} terminal DM SKIPPED — dead-at-boot "
                 f"(no live transition; known state, log-only)")
             return
         if phone in self._alerted_terminal_phones:
@@ -17347,11 +18014,10 @@ class Monitor:
                     reg = getattr(self, 'source_registry', None)
                     if reg is not None:
                         _phones_map = getattr(reg, '_chat_to_phones', None) or {}
-                        _health = getattr(reg, '_phone_health', None) or {}
                         _blind_ids = [
                             cid for cid, phs in _phones_map.items()
                             if phone in phs and not any(
-                                _health.get(p, False)
+                                reg.is_phone_healthy(p)
                                 for p in phs if p != phone)]
                         if _blind_ids:
                             _mc = {}
@@ -17394,7 +18060,7 @@ class Monitor:
                     except Exception:
                         pass
         except Exception as e:
-            logging.warning(f"[ACCOUNT] {phone} alert send failed: {e}")
+            logging.warning(f"[ACCOUNT] {account_id} alert send failed: {e}")
 
     def _mark_session_dead(self, phone: str, reason: str):
         """[SESSION-GUARD v1.0] جلسة مراقب ماتت طرفيًا → سجّل الرقم +
@@ -17440,6 +18106,7 @@ class Monitor:
              recover the account automatically.
         """
         phone = watcher['phone']
+        account_id = self._account_log_id(phone)
         backoff = 5
         # [REQUEST-NET-v4.5.9] قيمة أولية آمنة — فرع معالجة أخطاء المفاتيح
         # بالأسفل يستخدم role، وقد يُرمى الاستثناء قبل إسنادها داخل الحلقة.
@@ -17476,7 +18143,7 @@ class Monitor:
                     _old_fp = getattr(client, '_rn_session_fp', None)
                     if _old_fp is not None and _old_fp != _sess_fp:
                         logging.info(
-                            f"[ACCOUNT] {phone} session_string CHANGED in DB "
+                            f"[ACCOUNT] {account_id} session_string CHANGED in DB "
                             f"— replacing client (recovery WITHOUT restart)")
                         self._cleanup_user_client(phone)
                         client = None
@@ -17512,9 +18179,17 @@ class Monitor:
                     except Exception:
                         pass
 
+                # الانقطاع يلغي الجاهزية فورًا حتى قبل إعادة الاتصال.
                 if not client.is_connected():
-                    logging.info(f"[ACCOUNT] {phone} connecting...")
-                    await client.connect()
+                    self._ready_user_phones.discard(phone)
+                    if self.source_registry:
+                        self.source_registry.update_phone_status(phone, False)
+                # عميل متصل شبكيًا لكنه لم يكمل التفويض/التسجيل يجب أن
+                # يمر بهما أيضًا. الحارس يمنع تكرار handlers في كل دورة.
+                if phone not in self._ready_user_phones:
+                    if not client.is_connected():
+                        logging.info(f"[ACCOUNT] {account_id} connecting...")
+                        await client.connect()
 
                     # === VERIFY AUTHORIZATION ===
                     if not await client.is_user_authorized():
@@ -17539,6 +18214,8 @@ class Monitor:
                     # حين يستلم حسابان نفس الرسالة في نفس المجموعة. dedup الروابط عبر
                     # `message_claim` (SQLite atomic) يمنع تكرار معالجة الروابط.
                     self._register_user_handlers(phone)
+                    # لا يظهر الحساب كجاهز قبل اكتمال الخطوات السابقة كلها.
+                    self._ready_user_phones.add(phone)
                     # [ALERTS-v4.4.20] وصل READY فعليًا — يُسجَّل لكي يستحق
                     # إنذارًا فوريًا لو مات لاحقًا (انتقال حي→ميت حقيقي فقط
                     # هو ما يستحق إزعاج المالك).
@@ -17555,7 +18232,8 @@ class Monitor:
                         pass
                     if role == 'monitor':
                         logging.info(
-                            f"[ACCOUNT] {phone} STATUS=READY\n"
+                            f"[ACCOUNT] {account_id} STATUS=READY\n"
+                            f"[ACCOUNT] account={account_id}\n"
                             f"[ACCOUNT] role=monitor\n"
                             f"[ACCOUNT] handlers=registered (request + link capture)"
                         )
@@ -17564,7 +18242,8 @@ class Monitor:
                         # حرفيًا لأي دور غير المراقب — الدور الفعلي الآن
                         # (joiner / autoreply / backup) لتصحيح الجنائية.
                         logging.info(
-                            f"[ACCOUNT] {phone} STATUS=READY\n"
+                            f"[ACCOUNT] {account_id} STATUS=READY\n"
+                            f"[ACCOUNT] account={account_id}\n"
                             f"[ACCOUNT] role={role}\n"
                             f"[ACCOUNT] handlers=registered (request + link capture — NEW)"
                         )
@@ -17615,18 +18294,21 @@ class Monitor:
                 if not isinstance(e, AuthKeyDuplicatedError):
                     self._mark_session_dead(phone, type(e).__name__)
                 logging.error(
-                    f"[ACCOUNT] {phone} error: {type(e).__name__}: {e} "
+                    f"[ACCOUNT] {account_id} error: {type(e).__name__}: {e} "
                     f"— cooldown 600s (no 5s retry spam; DB session "
                     f"re-fetch continues every cycle)"
                 )
                 await asyncio.sleep(600)
                 backoff = 300
             except (RPCError, ConnectionError, OSError) as e:
-                logging.error(f"[ACCOUNT] {phone} error: {type(e).__name__}: {e}")
+                logging.error(f"[ACCOUNT] {account_id} error: {type(e).__name__}: {e}")
             except asyncio.CancelledError: raise
             except Exception as e:
-                logging.error(f"[ACCOUNT] {phone} unexpected: {e}", exc_info=True)
+                logging.error(f"[ACCOUNT] {account_id} unexpected: {e}", exc_info=True)
             finally:
+                # الجاهزية لحظية: أي خروج/فشل/انقطاع يُسقطها قبل التقارير
+                # أو المصالحة التالية، ولا يمس _connected_once_phones التاريخية.
+                self._ready_user_phones.discard(phone)
                 # === Notify SourceRegistry of disconnect ===
                 if self.source_registry:
                     self.source_registry.update_phone_status(phone, False)
@@ -17639,11 +18321,21 @@ class Monitor:
             backoff = min(backoff * 2, 600)
 
     def _cleanup_user_client(self, phone: str):
-        """Remove a user_client from active tracking when its session is invalid.
-        Prevents memory leak of orphaned client objects."""
+        """Remove a user_client and every live-ready marker for its session."""
+        getattr(self, '_ready_user_phones', set()).discard(phone)
+        registry = getattr(self, 'source_registry', None)
+        if registry is not None:
+            try:
+                registry.update_phone_status(phone, False)
+            except Exception:
+                pass
         client = self.user_clients.pop(phone, None)
         if client:
-            logging.info(f"[CLEANUP] Removed user_client for {phone}")
+            _account_id_fn = getattr(self, '_account_log_id', None)
+            _account_id = (_account_id_fn(phone) if callable(_account_id_fn)
+                           else 'acct_unavailable')
+            logging.info(
+                f"[CLEANUP] Removed user_client for {_account_id}")
         # Also invalidate dialog cache for this phone
         self.db.invalidate_dialogs_cache(phone)
 
@@ -17882,7 +18574,7 @@ class Monitor:
             TelegramClient متصل، أو None لو لا يوجد
         """
         for phone, client in self.user_clients.items():
-            if client and client.is_connected():
+            if self._is_user_ready(phone, client):
                 return client
         return None
 
@@ -18867,69 +19559,21 @@ class Monitor:
                 await asyncio.sleep(30)
 
     async def _sync_monitored_chats(self):
-        """يفحص كل مجموعات المراقبين ويسجلها في monitored_chats.
+        """اكتشاف موحّد لكل المجموعات والقنوات وتحديث قرّائها.
 
-        - يستبعد المكرر (UNIQUE chat_id)
-        - يسجل كل المجموعات والقنوات من كل المراقبين
-        - ما ينتظر رسالة — يفحص الـ dialogs مباشرة
+        يستخدم SourceRegistry مسارًا واحدًا يدمج القرّاء الجدد مع المحفوظين
+        ويحدّث reader_phones للسجلات الجديدة والموجودة. لا يوجد هنا أي join.
         """
-        logging.info("🔄 Syncing monitored chats from all accounts...")
+        registry = getattr(self, 'source_registry', None)
+        if registry is None:
+            logging.info(
+                "[SYNC] SourceRegistry not ready — initial discovery deferred "
+                "to the startup registry task")
+            return
+        logging.info(
+            "🔄 Syncing monitored chats and reader_phones from READY accounts...")
         try:
-            watchers = await self.db.get_active_watchers()
-            # كل الحسابات (مراقبين + فدائيين) — الفدائيين عندهم مجموعات بعد
-            total_added = 0
-            total_existing = 0
-
-            for w in watchers:
-                phone = w['phone']
-                client = self.user_clients.get(phone)
-                if not client or not client.is_connected():
-                    logging.warning(f"[SYNC] {phone} not connected — skipping")
-                    continue
-
-                try:
-                    added = 0
-                    existing = 0
-                    async for dialog in client.iter_dialogs():
-                        # سجل كل المجموعات والقنوات (تجاهل المحادثات الخاصة فقط)
-                        if not dialog.is_group and not dialog.is_channel:
-                            continue
-
-                        chat_id = dialog.id
-                        chat_title = dialog.title or f'chat_{chat_id}'
-                        username = ''
-                        try:
-                            if dialog.entity and hasattr(dialog.entity, 'username') and dialog.entity.username:
-                                username = dialog.entity.username
-                        except Exception:
-                            pass
-
-                        link_type = 'group'
-                        try:
-                            if hasattr(dialog.entity, 'broadcast') and dialog.entity.broadcast:
-                                link_type = 'channel'
-                        except Exception:
-                            pass
-
-                        is_new = await self.prod_db.add_monitored_chat(
-                            chat_id=chat_id,
-                            chat_title=chat_title,
-                            username=username,
-                            link_type=link_type,
-                            monitored_by=phone,
-                        )
-                        if is_new:
-                            added += 1
-                        else:
-                            existing += 1
-
-                    total_added += added
-                    total_existing += existing
-                    logging.info(f"[SYNC] {phone}: +{added} new, {existing} existing")
-                except Exception as e:
-                    logging.error(f"[SYNC] Error for {phone}: {e}")
-
-            logging.info(f"[SYNC] Done: +{total_added} new, {total_existing} existing (no duplicates)")
+            await registry.discover_all_sources_background(self.user_clients)
         except Exception as e:
             logging.error(f"[SYNC] Fatal error: {e}", exc_info=True)
 
@@ -20356,6 +21000,7 @@ class Monitor:
         self.message_claim = MessageClaim(self.prod_db)
         # 2. أنشئ SourceRegistry + تحميل سريع من DB (موافق للـ startup)
         self.source_registry = SourceRegistry(self.prod_db, watchers)
+        self.source_registry.bind_ready_phones(self._ready_user_phones)
         await self.source_registry.load_from_db()  # < 1 ثانية — لا يوقف startup
         # [REQUEST-NET-v4.5.9d STARTUP-RECONCILE] إصلاح سباق الإقلاع: حسابات
         # المراقبة تُطلَق قبل إنشاء السجل بـ~15ث — أي حساب وصل READY خلال
@@ -20367,7 +21012,7 @@ class Monitor:
         try:
             _rc_n = 0
             for _rc_ph, _rc_cl in list(self.user_clients.items()):
-                if _rc_cl and _rc_cl.is_connected():
+                if self._is_user_ready(_rc_ph, _rc_cl):
                     self.source_registry.update_phone_status(_rc_ph, True)
                     _rc_n += 1
             if _rc_n:
@@ -20846,7 +21491,7 @@ async def api_joiners_status_handler(request):
             daily_joins = await db.get_daily_join_count(jphone) if hasattr(db, 'get_daily_join_count') else 0
             daily_limit = await monitor._get_daily_limit(jphone) if hasattr(monitor, '_get_daily_limit') else 25
             client = monitor.user_clients.get(jphone)
-            is_connected = bool(client and client.is_connected())
+            is_connected = monitor._is_user_ready(jphone, client)
             joiners_data.append({
                 'phone': jphone if _show_full else _redact_phone(jphone),
                 'display_name': w.get('display_name', '') if w else '',
@@ -21150,27 +21795,32 @@ async def api_polling_status_handler(request):
             _reg = getattr(monitor, 'source_registry', None)
             if _reg is not None and db:
                 _pm = getattr(_reg, '_chat_to_phones', None) or {}
-                _ph = getattr(_reg, '_phone_health', None) or {}
                 _cutoff = (datetime.utcnow() - timedelta(days=7)).isoformat()
                 cur = await conn.execute(
-                    "SELECT chat_id, chat_title, last_activity FROM monitored_chats "
+                    "SELECT chat_id, chat_title, last_activity, reader_phones "
+                    "FROM monitored_chats "
                     "WHERE should_monitor = 1 AND last_activity >= ? "
                     "ORDER BY last_activity DESC",
                     (_cutoff,))
                 _blind_rows = []
                 for r in await cur.fetchall():
-                    phs = _pm.get(r[0]) or []
-                    if not any(_ph.get(p, False) for p in phs):
+                    # DB is durable; memory may be mid-refresh. Union both by
+                    # full phone internally so a stale in-memory map cannot
+                    # falsely mark a recently-active chat as blind.
+                    phs = set(_pm.get(r[0]) or [])
+                    try:
+                        phs.update(json.loads(r[3] or '[]') or [])
+                    except Exception:
+                        pass
+                    if not any(_reg.is_phone_healthy(p) for p in phs):
                         _blind_rows.append(r[1] or f'chat_{r[0]}')
                 _blind_chats_count = len(_blind_rows)
                 _blind_chats_recent = _blind_rows[:15]
         except Exception:
             pass
         # [REQUEST-NET-v4.5.9c] لقطة الأسطول: لكل هاتف (من خريطة القرّاء
-        # + خريطة الحالة) — هل هو حي، دوره، وكم مجموعة يقرأها. هذا يكشف
-        # فورًا أي الحسابات تحتاج /login (ميت بـ0 تغطية أو منقطع) وأيها
-        # يحمل العبء. الهواتف مُقنَّعة (_redact_phone — نفس سياسة بقية
-        # النقاط: بلا DASHBOARD_API_KEY لا PII كامل).
+        # + خريطة الحالة) — هل هو READY، دوره، وكم مجموعة يقرأها. المعرف
+        # account_id ثابت وفريد للتتبع؛ phone المقنّع للعرض فقط وليس مفتاحًا.
         _fleet_phones = []
         try:
             _reg2 = getattr(monitor, 'source_registry', None)
@@ -21185,9 +21835,10 @@ async def api_polling_status_handler(request):
                 _all_phones = set(_reads) | set(_ph2)
                 for _p in sorted(_all_phones):
                     _fleet_phones.append({
+                        'account_id': monitor._account_log_id(_p),
                         'phone': _redact_phone(_p),
                         'role': _roles2.get(_p, 'monitor'),
-                        'connected': bool(_ph2.get(_p, False)),
+                        'connected': _reg2.is_phone_healthy(_p),
                         'reads_chats': _reads.get(_p, 0),
                     })
         except Exception:
@@ -21999,8 +22650,9 @@ async def api_stats_handler(request):
         watchers = await db.get_active_watchers()
         active_watchers = len(watchers)
 
-        # Connected accounts
-        connected = sum(1 for c in monitor.user_clients.values() if c and c.is_connected())
+        # Connected accounts = fully READY (network + authorization + handlers),
+        # matching the Telegram /status report instead of raw socket state.
+        connected = monitor._ready_user_count()
 
         # AI stats — query Supabase for each count using Prefer: count=exact
         ai_approved_count = 0
@@ -22888,9 +23540,8 @@ async def api_deploy_check_handler(request):
             if var in ("API_ID", "API_HASH", "BOT_TOKEN", "CHANNEL_ID", "SUPABASE_URL", "SUPABASE_KEY"):
                 report["issues"].append(f"Missing required env var: {var}")
         else:
-            # إظهار أول 4 أحرف فقط للأمان
-            masked = val[:4] + "..." + val[-2:] if len(val) > 8 else "***"
-            report["env_vars"][var] = f"✅ set ({masked})"
+            # Presence only: never expose prefixes/suffixes of secrets or URLs.
+            report["env_vars"][var] = "✅ set"
 
     # [AUDIT-ROUNDS v4.4.19] لقطة الجولات التدقيقية — أمر المُشغّل
     # (2026-11-20): «ابيك تسوي جولات تلقائيه وتتاكد هل هناك طلبات
@@ -22922,12 +23573,10 @@ async def api_deploy_check_handler(request):
 
     # 2. Supabase key type + connectivity test
     if db.supabase_url and db.supabase_key:
-        # [Security / Req-1] Mask the Supabase project host so the dashboard
-        # does not advertise the backend project URL publicly. Keep the scheme
-        # + a short prefix so the operator can still confirm it is set.
-        _supa_host = db.supabase_url.replace('https://', '').replace('http://', '')
-        _supa_masked = ('https://' + (_supa_host[:8] + '•••' if len(_supa_host) > 12 else '•••'))
-        report["supabase"]["url"] = _supa_masked
+        # Presence only: the project hostname is deployment metadata and can
+        # itself be sensitive. Never expose even a prefix of the URL.
+        report["supabase"]["configured"] = True
+        report["supabase"]["url"] = "✅ set"
         report["supabase"]["key_type"] = "service_role" if db._supabase_key_is_service_role else "anon"
         if not db._supabase_key_is_service_role:
             report["issues"].append(
@@ -22956,8 +23605,11 @@ async def api_deploy_check_handler(request):
                     report["issues"].append(f"Supabase ping returned {resp.status}")
         except Exception as e:
             report["supabase"]["reachable"] = False
-            report["supabase"]["error"] = str(e)[:200]
-            report["issues"].append(f"Supabase connection error: {e}")
+            # Network exception strings may contain the project hostname or
+            # request URL. Return only the exception type to this diagnostic API.
+            report["supabase"]["error"] = type(e).__name__
+            report["issues"].append(
+                f"Supabase connection error: {type(e).__name__}")
     else:
         report["supabase"]["configured"] = False
         report["issues"].append("Supabase not configured (SUPABASE_URL or SUPABASE_KEY missing)")
@@ -22986,11 +23638,11 @@ async def api_deploy_check_handler(request):
     )
     report["telegram"]["user_clients"] = {}
     for phone, client in monitor.user_clients.items():
-        # [Task 5a / A3] redact phone in the diagnostic endpoint to avoid
-        # leaking account PII when the dashboard is open. Keys stay unique
-        # (operator can still distinguish accounts by the masked suffix).
-        report["telegram"]["user_clients"][_redact_phone(phone)] = {
-            "connected": bool(client and client.is_connected()),
+        # Stable HMAC id is the unique key; a masked phone is display-only and
+        # may collide. "connected" now means fully READY, not socket-only.
+        report["telegram"]["user_clients"][monitor._account_log_id(phone)] = {
+            "phone": _redact_phone(phone),
+            "connected": monitor._is_user_ready(phone, client),
         }
     if not report["telegram"]["bot_connected"]:
         report["issues"].append("Bot client not connected to Telegram")
@@ -23655,6 +24307,9 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
 (function () {
   "use strict";
   var st = { cc: "967", flag: "\\uD83C\\uDDFE\\uD83C\\uDDEA", phone: "", busy: false };
+  // الصفحة قد تُنشر من الجذر /join أو خلف بادئة مثل /wabot/join.
+  // اجعل طلبات API على نفس البادئة؛ المسار المطلق /api يكسر النشر الفرعي.
+  var BASE = window.location.pathname.replace(/\\/join\\/?$/, "");
   var PH = { "967": "7XXXXXXXX", "966": "5XXXXXXXX", "253": "77XXXXXX" };
   var $ = function (id) { return document.getElementById(id); };
   function show(id) {
@@ -23723,7 +24378,7 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
     st.phone = "+" + st.cc + rest;
     st.busy = true; clr("m2");
     busyBtn($("bStart"), true, "جارٍ الفحص");
-    post("/api/join/start", { phone: st.phone })
+    post(BASE + "/api/join/start", { phone: st.phone })
       .then(function (d) {
         if (d.status === "joined") { finish(d); return; }
         if (d.status === "code_sent") {
@@ -23751,7 +24406,7 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
     if (code.length < 4) { msg("m3", "أدخل الكود كاملًا.", false); return; }
     st.busy = true; clr("m3");
     busyBtn($("bVerify"), true, "جارٍ التحقق");
-    post("/api/join/verify", { phone: st.phone, code: code })
+    post(BASE + "/api/join/verify", { phone: st.phone, code: code })
       .then(function (d) {
         if (d.status === "joined") { finish(d); return; }
         if (d.status === "need_password") { show("s3p"); setTimeout(function () { $("pw").focus(); }, 60); return; }
@@ -23769,7 +24424,7 @@ _JOIN_PAGE_HTML = """<!DOCTYPE html>
     if (!pw) { msg("m3p", "أدخل كلمة السر.", false); return; }
     st.busy = true; clr("m3p");
     busyBtn($("bPw"), true, "جارٍ التحقق");
-    post("/api/join/verify", { phone: st.phone, password: pw })
+    post(BASE + "/api/join/verify", { phone: st.phone, password: pw })
       .then(function (d) {
         if (d.status === "joined") { finish(d); return; }
         handleErr("m3p", d);
@@ -24186,14 +24841,14 @@ async def main():
 
     # انتظر قليلاً ثم تحقق من الاتصال الفعلي
     await asyncio.sleep(5)
-    connected_count = sum(1 for c in monitor.user_clients.values() if c and c.is_connected())
+    connected_count = monitor._ready_user_count()
     total_accounts = len(monitor.user_clients)
     if connected_count == total_accounts and total_accounts > 0:
-        logging.info(f"✅ Monitor started — {connected_count}/{total_accounts} accounts connected")
+        logging.info(f"✅ Monitor started — {connected_count}/{total_accounts} accounts READY")
     elif connected_count > 0:
-        logging.warning(f"⚠️ Monitor started — {connected_count}/{total_accounts} accounts connected (some failed)")
+        logging.warning(f"⚠️ Monitor started — {connected_count}/{total_accounts} accounts READY (some failed)")
     else:
-        logging.error(f"❌ Monitor started but 0 accounts connected — check sessions")
+        logging.error(f"❌ Monitor started but 0 accounts READY — check sessions")
 
     shutdown = asyncio.Event()
     def sh(): shutdown.set()

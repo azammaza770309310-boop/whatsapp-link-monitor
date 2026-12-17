@@ -1540,6 +1540,150 @@ async def test_Y():
         record("Y: exception", False, str(e))
 
 
+# === Test Z: READY-bound discovery and reader merge (local fakes only) ===
+
+class _DiscoveryClientFake:
+    def __init__(self, dialogs, connected=True):
+        self.dialogs = dialogs
+        self.connected = connected
+        self.iter_calls = 0
+
+    def is_connected(self):
+        return self.connected
+
+    def iter_dialogs(self):
+        self.iter_calls += 1
+
+        async def _generate():
+            for dialog in self.dialogs:
+                yield dialog
+
+        return _generate()
+
+
+def _discovery_dialog(chat_id, title):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        id=chat_id,
+        title=title,
+        is_group=True,
+        is_channel=False,
+        entity=SimpleNamespace(username='', broadcast=False),
+    )
+
+
+async def test_Z_ready_discovery_merges_old_and_new_readers():
+    print("\n--- Test Z: READY discovery merges existing and new readers ---")
+    try:
+        from source_registry import SourceRegistry
+        prod_db, _ = await make_test_db()
+        watchers = [
+            {'phone': 'A', 'role': 'monitor'},
+            {'phone': 'B', 'role': 'monitor'},
+            {'phone': 'OLD', 'role': 'monitor'},
+        ]
+        registry = SourceRegistry(prod_db, watchers)
+        ready = {'A'}
+        registry.bind_ready_phones(ready)
+        registry.update_phone_status('A', True)
+        # A socket/reconciliation attempt cannot revive non-READY OLD or B.
+        registry.update_phone_status('OLD', True)
+        registry.update_phone_status('B', True)
+        record('Z: non-READY accounts cannot be revived by health updates',
+               not registry.is_phone_healthy('OLD')
+               and not registry.is_phone_healthy('B'))
+
+        existing_id = -880001
+        new_id = -880002
+        skipped_id = -880003
+        await prod_db.add_monitored_chat(
+            chat_id=existing_id, chat_title='Existing group', username='',
+            link_type='group', monitored_by='OLD')
+        await prod_db.update_monitored_chat(
+            existing_id, reader_phones=json.dumps(['OLD']),
+            primary_reader='OLD', monitored_by='OLD')
+
+        clients = {
+            'A': _DiscoveryClientFake([
+                _discovery_dialog(existing_id, 'Existing group'),
+                _discovery_dialog(new_id, 'New group'),
+            ]),
+            # B has a connected socket but is deliberately not READY.
+            'B': _DiscoveryClientFake([
+                _discovery_dialog(skipped_id, 'Must not be read'),
+            ]),
+        }
+        await registry.discover_all_sources_background(clients)
+        record('Z: discovery never reads from a non-READY connected client',
+               clients['A'].iter_calls == 1 and clients['B'].iter_calls == 0)
+
+        chats = await prod_db.get_monitored_chats(limit=100)
+        by_id = {c['chat_id']: c for c in chats}
+        existing_readers = json.loads(by_id[existing_id]['reader_phones'] or '[]')
+        record('Z: existing chat gains new READY reader without losing OLD',
+               set(existing_readers) == {'OLD', 'A'}
+               and set(registry._chat_to_phones[existing_id]) == {'OLD', 'A'})
+        record('Z: newly discovered chat is persisted and indexed',
+               new_id in by_id and registry._chat_to_phones.get(new_id) == ['A'])
+        record('Z: non-READY-only chat is not falsely claimed as covered',
+               skipped_id not in by_id and skipped_id not in registry._chat_to_phones)
+        record('Z: primary reader is READY A; offline OLD remains future fallback',
+               by_id[existing_id]['primary_reader'] == 'A'
+               and registry.get_reader(existing_id) == 'A'
+               and not registry.is_phone_healthy('OLD'))
+
+        ready.remove('A')
+        record('Z: removing READY immediately removes live coverage',
+               not registry.is_phone_healthy('A')
+               and registry.get_reader(existing_id) is None
+               and set(existing_readers) == {'OLD', 'A'})
+        ready.add('A')
+        registry.update_phone_status('A', True)
+        record('Z: returning READY account becomes reader without role changes',
+               registry.get_reader(existing_id) == 'A'
+               and registry._phone_to_role == {
+                   'A': 'monitor', 'B': 'monitor', 'OLD': 'monitor'})
+    except Exception as e:
+        record('Z: READY discovery/merge exception', False, str(e))
+
+
+async def test_ZZ_discovery_lock_skips_overlap():
+    print("\n--- Test ZZ: overlapping discovery rounds are skipped ---")
+    try:
+        from source_registry import SourceRegistry
+        prod_db, _ = await make_test_db()
+        registry = SourceRegistry(prod_db, [{'phone': 'A', 'role': 'monitor'}])
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+        active = 0
+        max_active = 0
+
+        async def _controlled_discovery(user_clients):
+            nonlocal calls, active, max_active
+            calls += 1
+            active += 1
+            max_active = max(max_active, active)
+            started.set()
+            await release.wait()
+            active -= 1
+
+        registry._discover_all_sources = _controlled_discovery
+        first = asyncio.create_task(registry.discover_all_sources_background({}))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        # The second request returns immediately instead of queuing another pass.
+        await asyncio.wait_for(
+            registry.discover_all_sources_background({}), timeout=1)
+        overlap_safe = calls == 1 and max_active == 1 and not first.done()
+        release.set()
+        await asyncio.wait_for(first, timeout=1)
+        record('ZZ: one discovery round at a time; overlap not queued',
+               overlap_safe and calls == 1 and max_active == 1,
+               f'calls={calls}, max_active={max_active}')
+    except Exception as e:
+        record('ZZ: discovery lock exception', False, str(e))
+
+
 # === Main runner ===
 
 async def main():
@@ -1574,6 +1718,9 @@ async def main():
     await test_W()
     await test_X()
     await test_Y()
+    # READY-bound discovery and overlap regressions
+    await test_Z_ready_discovery_merges_old_and_new_readers()
+    await test_ZZ_discovery_lock_skips_overlap()
 
     # [infra] close all aiosqlite connections before the loop tears down
     await close_all_test_dbs()

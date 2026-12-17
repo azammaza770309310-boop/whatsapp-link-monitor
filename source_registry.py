@@ -26,7 +26,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 # -------------------------------------------------------------------
 # MessageClaim — atomic claim with claim_token + lease_until
@@ -217,6 +217,38 @@ class SourceRegistry:
         }
         self._chat_locks: Dict[int, asyncio.Lock] = {}
         self._lock = asyncio.Lock()
+        # الإنتاج يربط هذه المجموعة الحية بجاهزية Monitor الفعلية. إبقاؤها
+        # اختيارية يحافظ على عقود الاختبارات/المستدعين القدامى الذين ينشئون
+        # SourceRegistry(prod_db, watchers) ويحدّثون الصحة مباشرة.
+        self._ready_phones: Optional[Set[str]] = None
+        # جولة dialogs واحدة فقط في كل لحظة؛ الطلب المتداخل يُدمج بالاكتفاء
+        # بالجولة الجارية بدل تشغيل جولة ثانية ومضاعفة نداءات Telegram.
+        self._discovery_lock = asyncio.Lock()
+
+    def bind_ready_phones(self, ready_phones: Optional[Set[str]]):
+        """اربط الجاهزية اللحظية دون تغيير توقيع discover أو constructor."""
+        self._ready_phones = ready_phones
+        if ready_phones is not None:
+            for phone in list(self._phone_health):
+                if phone not in ready_phones:
+                    self._phone_health[phone] = False
+                    self._phone_load[phone] = 0
+
+    def is_phone_ready(self, phone: str, client=None) -> bool:
+        """اتصال الشبكة وحده لا يكفي عندما تكون الجاهزية مربوطة."""
+        try:
+            if self._ready_phones is not None and phone not in self._ready_phones:
+                return False
+            if client is not None and not client.is_connected():
+                return False
+            return True
+        except Exception:
+            return False
+
+    def is_phone_healthy(self, phone: str) -> bool:
+        """صحة قابلة للاستخدام في اختيار القارئ وقياس التغطية."""
+        return bool(self._phone_health.get(phone, False)) and \
+            self.is_phone_ready(phone)
 
     async def load_from_db(self):
         """Fast load from monitored_chats — no Telegram API calls.
@@ -245,7 +277,16 @@ class SourceRegistry:
         logging.info(f"[REGISTRY] Loaded {len(self._chat_to_phones)} sources from DB")
 
     async def discover_all_sources_background(self, user_clients: Dict[str, object]):
-        """Background discovery — iterates dialogs from all connected accounts.
+        """شغّل جولة واحدة كحد أقصى؛ لا تنتظر جولة أخرى ولا تكررها."""
+        if self._discovery_lock.locked():
+            logging.info(
+                "[REGISTRY] Discovery already running — overlapping request skipped")
+            return
+        async with self._discovery_lock:
+            await self._discover_all_sources(user_clients)
+
+    async def _discover_all_sources(self, user_clients: Dict[str, object]):
+        """Background discovery — iterates dialogs from all ready accounts.
 
         Updates reader_phones in DB. Does not delete existing sources
         (an account may be temporarily offline).
@@ -257,8 +298,8 @@ class SourceRegistry:
             chat_metadata: Dict[int, dict] = {}
 
             for phone, client in user_clients.items():
-                if not client or not client.is_connected():
-                    logging.info(f"[REGISTRY] {phone} not connected — skipping discovery")
+                if not client or not self.is_phone_ready(phone, client):
+                    logging.info(f"[REGISTRY] {phone} not READY — skipping discovery")
                     continue
                 try:
                     count = 0
@@ -331,12 +372,12 @@ class SourceRegistry:
                     primary_reader = ''
                     for p in phones_list:
                         if (self._phone_to_role.get(p) == 'monitor'
-                                and self._phone_health.get(p, False)):
+                                and self.is_phone_healthy(p)):
                             primary_reader = p
                             break
                     if not primary_reader:
                         for p in phones_list:
-                            if self._phone_health.get(p, False):
+                            if self.is_phone_healthy(p):
                                 primary_reader = p
                                 break
                     if not primary_reader and phones_list:
@@ -364,7 +405,14 @@ class SourceRegistry:
             logging.error(f"[REGISTRY] discovery fatal: {e}", exc_info=True)
 
     def update_phone_status(self, phone: str, connected: bool):
-        """Update account connection status (called from _run_user_client)."""
+        """Update account readiness (called from _run_user_client).
+
+        عند ربط الجاهزية، لا تستطيع مصالحة تعتمد على منفذ الشبكة وحده إحياء
+        حساب لم يجتز is_user_authorized وتسجيل المعالجات.
+        """
+        if connected and self._ready_phones is not None \
+                and phone not in self._ready_phones:
+            connected = False
         self._phone_health[phone] = connected
         if not connected:
             # Reset load (any in-flight polls will fail anyway)
@@ -390,7 +438,7 @@ class SourceRegistry:
         monitors = [
             p for p in phones
             if self._phone_to_role.get(p) == 'monitor'
-            and self._phone_health.get(p, False)
+            and self.is_phone_healthy(p)
         ]
         if monitors:
             # Find min load, then random pick among ties
@@ -405,7 +453,7 @@ class SourceRegistry:
         joiners = [
             p for p in phones
             if self._phone_to_role.get(p) == 'joiner'
-            and self._phone_health.get(p, False)
+            and self.is_phone_healthy(p)
         ]
         if joiners:
             loads = {p: self._phone_load.get(p, 0) for p in joiners}
@@ -611,8 +659,8 @@ class PollingScheduler:
                         _clients = getattr(self.monitor, 'user_clients', None) or {}
                         _healed = 0
                         for _ph, _cl in list(_clients.items()):
-                            if _cl and _cl.is_connected() \
-                                    and not self.registry._phone_health.get(_ph, False):
+                            if self.registry.is_phone_ready(_ph, _cl) \
+                                    and not self.registry.is_phone_healthy(_ph):
                                 self.registry.update_phone_status(_ph, True)
                                 _healed += 1
                         if _healed:
