@@ -78,6 +78,17 @@ class AutoReplyEngine:
         self.daily_cap = max(1, _env_int('AUTOREPLY_DAILY_CAP', 25))
         self.min_interval_s = max(30, _env_int('AUTOREPLY_MIN_INTERVAL_S', 240))
         self.contact_cooldown_h = max(1, _env_int('AUTOREPLY_CONTACT_COOLDOWN_H', 24))
+        # رقم التواصل كما يظهر في صور الإثبات المعتمدة من المُشغّل.
+        self.contact_phone = '+9677770309310'
+        self.proofs_enabled = _env_bool('AUTOREPLY_PROOFS_ENABLED', True)
+        self.proofs_dir = str(os.getenv(
+            'AUTOREPLY_PROOFS_DIR',
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         'assets', 'autoreply_proofs'))).strip()
+        # ألبوم واحد فقط للعميل خلال تبريد الرد، حتى لو نجحت عدة حسابات.
+        # الحجز متزامن قبل أي await لمنع سباق طلبين مختلفين للعميل نفسه.
+        self._proof_inflight = set()
+        self._proof_sent: Dict[int, datetime] = {}
         # --- حالة الحسابات ---
         # phone → عدد المرسل اليوم (يُصفَّر مع اليوم الجديد)
         self._sent_today: Dict[str, int] = {}
@@ -115,6 +126,9 @@ class AutoReplyEngine:
             'skip_cap': 0,
             'flood_events': 0,
             'send_errors': 0,
+            'proof_sent': 0,
+            'proof_skip_dedup': 0,
+            'proof_errors': 0,
         }
 
     # ------------------------------------------------------------------
@@ -253,12 +267,21 @@ class AutoReplyEngine:
         count = min(count, len(candidates))
         start = self._reply_rr % len(candidates)
         self._reply_rr = (self._reply_rr + count) % len(candidates)
-        return [candidates[(start + i) % len(candidates)] for i in range(count)]
+        # النص يتغير حسب الموضوع والحساب، بينما يبقى رقم التواصل ثابتًا
+        # وواضحًا. السعر والتفاصيل النهائية لا يقررهما الرد الآلي.
+        return [
+            f"{candidates[(start + i) % len(candidates)]}\n\n"
+            f"للتواصل المباشر: {self.contact_phone}\n"
+            "السعر والتفاصيل النهائية يكملها معك الفريق"
+            for i in range(count)
+        ]
 
     def pick_greeting(self, raw_text: str) -> str:
         """واجهة التوافق القديمة: تختار ردًا واحدًا من الخطة نفسها."""
         planned = self.greeting_plan(raw_text, 1)
-        return planned[0] if planned else self._GREET_GENERIC_BODIES[0]
+        return planned[0] if planned else (
+            f"{self._GREET_GENERIC_BODIES[0]}\n\n"
+            f"للتواصل المباشر: {self.contact_phone}")
 
     # ------------------------------------------------------------------
     # الحسابات
@@ -308,11 +331,30 @@ class AutoReplyEngine:
         return avail[self._rr % len(avail)]
 
     def _prune_contacted(self):
-        """إبقاء ذاكرة تبريد العملاء محدودة (أسبوع)."""
-        if len(self._contacted) > 5000:
+        """إبقاء ذاكرة تبريد العملاء والألبومات محدودة (أسبوع)."""
+        if len(self._contacted) > 5000 or len(self._proof_sent) > 5000:
             cutoff = datetime.now() - timedelta(days=7)
             for key in [k for k, t in self._contacted.items() if t < cutoff]:
                 self._contacted.pop(key, None)
+            for key in [k for k, t in self._proof_sent.items() if t < cutoff]:
+                self._proof_sent.pop(key, None)
+
+    def _proof_files(self) -> List[str]:
+        """أصول محلية فقط؛ بحد أقصى عشر صور لألبوم Telethon واحد."""
+        if not self.proofs_enabled or not self.proofs_dir:
+            return []
+        try:
+            allowed = {'.jpg', '.jpeg', '.png', '.webp'}
+            files = [
+                os.path.join(self.proofs_dir, name)
+                for name in sorted(os.listdir(self.proofs_dir))
+                if os.path.isfile(os.path.join(self.proofs_dir, name))
+                and os.path.splitext(name)[1].lower() in allowed
+            ]
+            return files[:10]
+        except Exception as e:
+            logger.debug(f"[AUTOREPLY] proof assets unavailable: {e}")
+            return []
 
     def _prune_request_done(self, now_mono: Optional[float] = None):
         """منع تكرار الطلب 24 ساعة مع سقف ذاكرة ثابت للطلبات المنتهية."""
@@ -529,6 +571,95 @@ class AutoReplyEngine:
             self._account_inflight.discard(phone)
             self._contact_inflight.discard(contact_key)
 
+    async def _send_proof_album(self, acc: Dict, sid: int, username: str,
+                                source_phone: str) -> bool:
+        """يرسل ألبومًا واحدًا بعد نجاح نص، ولا يؤثر فشله في ذلك النص.
+
+        الاختيار يتم من حساب نجحت رسالته فعلًا. مفتاح العميل — لا مفتاح
+        الحساب — هو ما يمنع الألبومات المتكررة من بقية حسابات الرد.
+        """
+        phone, client = acc['phone'], acc['client']
+        reserved = False
+        try:
+            if not self.proofs_enabled:
+                return False
+            files = self._proof_files()
+            if not files:
+                self.stats['proof_errors'] += 1
+                logger.warning("[AUTOREPLY] proof album skipped: no readable assets")
+                return False
+
+            now = datetime.now()
+            last = self._proof_sent.get(sid)
+            if sid in self._proof_inflight or (
+                    last and now - last < timedelta(hours=self.contact_cooldown_h)):
+                self.stats['proof_skip_dedup'] += 1
+                return False
+            # لا يوجد await بين الفحص والحجز؛ لا يمكن لمهمتين اجتيازه معًا.
+            self._proof_inflight.add(sid)
+            reserved = True
+
+            ent = await self._resolve_entity(client, sid, source_phone, username)
+            if ent is None:
+                self.stats['proof_errors'] += 1
+                return False
+            caption = (
+                "نماذج من آراء العملاء والدرجات\n"
+                f"للتواصل المباشر: {self.contact_phone}"
+            )
+            await asyncio.wait_for(
+                client.send_file(ent, files, caption=caption), timeout=60)
+            self._proof_sent[sid] = datetime.now()
+            self.stats['proof_sent'] += 1
+            logger.info(
+                f"[AUTOREPLY] ✅ proof album sent uid={sid} from={phone} "
+                f"files={len(files)}")
+            return True
+        except Exception as e:
+            ename = type(e).__name__
+            estr = str(e) or ''
+            # قيود تيليجرام على الحساب تنطبق على الصور أيضًا؛ لا نعيد
+            # المحاولة من حساب آخر ولا نحول فشل الألبوم إلى فشل الرد.
+            if 'FloodWait' in ename or 'FLOOD_WAIT' in estr.upper():
+                try:
+                    wait_s = int(getattr(e, 'seconds', 0) or 60)
+                except Exception:
+                    wait_s = 60
+                self._next_allowed[phone] = (
+                    datetime.now() + timedelta(seconds=wait_s + 30))
+                try:
+                    fwm = getattr(self._m, 'floodwait_mgr', None)
+                    if fwm is not None:
+                        await fwm.block(phone, wait_s + 30)
+                except Exception:
+                    pass
+                self.stats['flood_events'] += 1
+                await self._notify_team_flood(
+                    phone, wait_s + 30, f"FloodWait أثناء الصور {wait_s} ثانية")
+            elif 'PeerFlood' in ename or 'PEER_FLOOD' in estr.upper():
+                self._next_allowed[phone] = (
+                    datetime.now() + timedelta(hours=24))
+                try:
+                    fwm = getattr(self._m, 'floodwait_mgr', None)
+                    if fwm is not None:
+                        await fwm.block(phone, 86400)
+                except Exception:
+                    pass
+                self.stats['flood_events'] += 1
+                await self._notify_team_flood(
+                    phone, 86400, "PeerFlood أثناء الصور — 24 ساعة كاملة")
+            elif 'UserPrivacyRestricted' in ename or 'privacy' in estr.lower():
+                logger.info(f"[AUTOREPLY] proof album privacy restricted uid={sid}")
+            else:
+                logger.warning(
+                    f"[AUTOREPLY] proof album failed via {phone}: "
+                    f"{ename}: {estr}")
+            self.stats['proof_errors'] += 1
+            return False
+        finally:
+            if reserved:
+                self._proof_inflight.discard(sid)
+
     async def greet(self, sender_id: int, sender_display: str,
                     username: str, chat_id: int, msg_id: int,
                     raw_text: str, source_phone: str = '') -> bool:
@@ -630,6 +761,13 @@ class AutoReplyEngine:
                   for acc, text in zip(eligible, texts)),
                 return_exceptions=True)
             sent = sum(1 for result in results if result is True)
+            if sent:
+                # لا نرسل صورًا إذا فشلت كل الرسائل النصية. أول حساب ناجح
+                # فقط يرسل الألبوم؛ بقية الحسابات تحتفظ بردودها النصية.
+                proof_acc = next(
+                    acc for acc, result in zip(eligible, results) if result is True)
+                await self._send_proof_album(
+                    proof_acc, sid, str(username or ''), str(source_phone or ''))
             logger.info(
                 f"[AUTOREPLY] request done chat={chat_id} msg={msg_id}: "
                 f"{sent}/{len(eligible)} greetings sent")
@@ -761,6 +899,8 @@ class AutoReplyEngine:
             f"| سقف {s['skip_cap']} | كيان {s['skip_entity']} "
             f"| خصوصية {s['skip_privacy']}",
             f"⚠️ فيض (احترمناه): {s['flood_events']} | أخطاء إرسال: {s['send_errors']}",
+            f"🖼️ ألبومات الإثبات: {s['proof_sent']} | منع تكرار {s['proof_skip_dedup']} "
+            f"| أخطاء غير قاتلة {s['proof_errors']}",
             f"⚙️ enabled={self.enabled} | سقف/يوم={self.daily_cap} | "
             f"فاصل≥{self.min_interval_s}ث | تبريد العميل={self.contact_cooldown_h}س",
             "",
