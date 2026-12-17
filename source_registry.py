@@ -28,6 +28,43 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
+
+# الأدوار المركّبة تُحفظ كنص واحد في Supabase. القيمة القانونية
+# monitor+autoreply تعني أن الحساب نفسه قارئ ومرشح للرد، لا صفان ولا عميلان.
+_MERGEABLE_WATCHER_ROLES = frozenset({'monitor', 'autoreply'})
+
+
+def watcher_role_flags(role: Optional[str]) -> Set[str]:
+    """حوّل الدور المخزن إلى مجموعة صلاحيات، مع التوافق للدور الفارغ."""
+    flags = {
+        part.strip().lower()
+        for part in str(role or 'monitor').split('+')
+        if part.strip()
+    }
+    return flags or {'monitor'}
+
+
+def watcher_has_role(role: Optional[str], required: str) -> bool:
+    """هل يملك الحساب كل الصلاحيات المطلوبة؟ يدعم الدور المفرد والمركّب."""
+    required_flags = watcher_role_flags(required)
+    return required_flags.issubset(watcher_role_flags(role))
+
+
+def merge_watcher_roles(existing_role: Optional[str], requested_role: Optional[str]) -> str:
+    """ادمج monitor وautoreply عند إعادة إضافة الحساب نفسه.
+
+    بقية التحويلات (joiner/backup) تبقى استبدالًا صريحًا كما كانت، ولا
+    تُكتسب صلاحية انضمام ضمنيًا من عملية دمج المراقبة والرد.
+    """
+    existing = watcher_role_flags(existing_role)
+    requested = watcher_role_flags(requested_role)
+    if existing <= _MERGEABLE_WATCHER_ROLES and requested <= _MERGEABLE_WATCHER_ROLES:
+        combined = existing | requested
+        return '+'.join(
+            role for role in ('monitor', 'autoreply') if role in combined)
+    return requested_role or 'monitor'
+
+
 # -------------------------------------------------------------------
 # MessageClaim — atomic claim with claim_token + lease_until
 # -------------------------------------------------------------------
@@ -234,6 +271,12 @@ class SourceRegistry:
                     self._phone_health[phone] = False
                     self._phone_load[phone] = 0
 
+    def update_phone_role(self, phone: str, role: Optional[str]):
+        """حدّث الصلاحيات عند إعادة قراءة الحساب من Supabase دون عميل جديد."""
+        self._phone_to_role[phone] = role or 'monitor'
+        self._phone_health.setdefault(phone, False)
+        self._phone_load.setdefault(phone, 0)
+
     def is_phone_ready(self, phone: str, client=None) -> bool:
         """اتصال الشبكة وحده لا يكفي عندما تكون الجاهزية مربوطة."""
         try:
@@ -272,7 +315,7 @@ class SourceRegistry:
                 if not phones and chat.get('monitored_by'):
                     phones = [chat['monitored_by']]
                 # Sort: monitors first
-                phones.sort(key=lambda p: 0 if self._phone_to_role.get(p) == 'monitor' else 1)
+                phones.sort(key=lambda p: 0 if watcher_has_role(self._phone_to_role.get(p), 'monitor') else 1)
                 self._chat_to_phones[chat_id] = phones
         logging.info(f"[REGISTRY] Loaded {len(self._chat_to_phones)} sources from DB")
 
@@ -363,7 +406,7 @@ class SourceRegistry:
                     merged_phones = new_phones | existing_phones
                     phones_list = list(merged_phones)
                     # Sort: monitors first, then joiners
-                    phones_list.sort(key=lambda p: 0 if self._phone_to_role.get(p) == 'monitor' else 1)
+                    phones_list.sort(key=lambda p: 0 if watcher_has_role(self._phone_to_role.get(p), 'monitor') else 1)
                     self._chat_to_phones[chat_id] = phones_list
 
                     meta = chat_metadata.get(chat_id, {})
@@ -371,7 +414,7 @@ class SourceRegistry:
                     # else first phone in list (even if offline — for reference)
                     primary_reader = ''
                     for p in phones_list:
-                        if (self._phone_to_role.get(p) == 'monitor'
+                        if (watcher_has_role(self._phone_to_role.get(p), 'monitor')
                                 and self.is_phone_healthy(p)):
                             primary_reader = p
                             break
@@ -437,7 +480,7 @@ class SourceRegistry:
         # 1. Connected Monitors
         monitors = [
             p for p in phones
-            if self._phone_to_role.get(p) == 'monitor'
+            if watcher_has_role(self._phone_to_role.get(p), 'monitor')
             and self.is_phone_healthy(p)
         ]
         if monitors:
@@ -452,7 +495,7 @@ class SourceRegistry:
         # 2. Fallback: connected Joiners
         joiners = [
             p for p in phones
-            if self._phone_to_role.get(p) == 'joiner'
+            if watcher_has_role(self._phone_to_role.get(p), 'joiner')
             and self.is_phone_healthy(p)
         ]
         if joiners:

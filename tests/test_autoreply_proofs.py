@@ -7,15 +7,23 @@ import os
 import unittest
 
 from autoreply_engine import AutoReplyEngine
+from source_registry import watcher_has_role
 
 
 class FakeDB:
-    def __init__(self, phones):
-        self._accounts = [{"phone": phone, "role": "autoreply"} for phone in phones]
+    def __init__(self, phones, roles=None):
+        roles = roles or {}
+        self._accounts = [
+            {"phone": phone, "role": roles.get(phone, "autoreply")}
+            for phone in phones
+        ]
 
     async def get_watchers_by_role(self, role):
         assert role == "autoreply"
-        return list(self._accounts)
+        return [
+            account for account in self._accounts
+            if watcher_has_role(account["role"], role)
+        ]
 
 
 class FakeClient:
@@ -147,6 +155,20 @@ class AutoReplyProofTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first)
         self.assertFalse(second)
         self.assertEqual(sum(len(client.albums) for client in clients), 1)
+
+    async def test_dual_role_account_uses_the_same_single_client(self):
+        client = FakeClient("+10000000060")
+        engine = self.make_engine([client])
+        engine._m.db = FakeDB(
+            [client.phone], roles={client.phone: "monitor+autoreply"})
+
+        accounts = await engine._autoreply_accounts()
+
+        self.assertEqual(len(accounts), 1)
+        self.assertIs(accounts[0]["client"], client)
+        self.assertEqual(accounts[0]["phone"], client.phone)
+        self.assertEqual(len(engine._m.user_clients), 1)
+        self.assertIs(engine._m.user_clients[client.phone], client)
 
     async def test_all_proof_assets_are_present_and_nonempty(self):
         engine = self.make_engine([])

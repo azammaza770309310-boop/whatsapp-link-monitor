@@ -1684,6 +1684,151 @@ async def test_ZZ_discovery_lock_skips_overlap():
         record('ZZ: discovery lock exception', False, str(e))
 
 
+async def test_dual_watcher_monitor_and_autoreply():
+    """الدور المركّب يبقى قارئًا ومرشحًا للرد بعد restart، بلا صلاحية join."""
+    print("\n--- Test dual watcher: monitor + autoreply ---")
+    try:
+        from source_registry import (
+            SourceRegistry, merge_watcher_roles, watcher_has_role)
+
+        merge_ok = (
+            merge_watcher_roles('monitor', 'autoreply') == 'monitor+autoreply'
+            and merge_watcher_roles('autoreply', 'monitor') == 'monitor+autoreply'
+            and merge_watcher_roles('monitor+autoreply', 'autoreply') == 'monitor+autoreply'
+            and merge_watcher_roles('monitor', 'joiner') == 'joiner'
+            and watcher_has_role('monitor+autoreply', 'monitor')
+            and watcher_has_role('monitor+autoreply', 'autoreply')
+            and not watcher_has_role('monitor+autoreply', 'joiner'))
+        record('DUAL: role flags merge in both directions without join permission',
+               merge_ok)
+
+        watchers = [
+            {'phone': 'DUAL', 'role': 'monitor+autoreply'},
+            {'phone': 'MONITOR', 'role': 'monitor'},
+            {'phone': 'JOINER', 'role': 'joiner'},
+        ]
+
+        # اختبر الفلترة الفعلية في DatabaseManager، لا نسخة مكررة من منطقها.
+        import bot
+        db = object.__new__(bot.DatabaseManager)
+
+        async def active_watchers():
+            return list(watchers)
+
+        db.get_active_watchers = active_watchers
+        monitors = await db.get_watchers_by_role('monitor')
+        autoreplies = await db.get_watchers_by_role('autoreply')
+        joiners = await db.get_watchers_by_role('joiner')
+        record('DUAL: one stored watcher appears in monitor and autoreply queries',
+               [w['phone'] for w in monitors] == ['DUAL', 'MONITOR']
+               and [w['phone'] for w in autoreplies] == ['DUAL']
+               and [w['phone'] for w in joiners] == ['JOINER'])
+
+        prod_db, _ = await make_test_db()
+        registry = SourceRegistry(prod_db, watchers)
+        chat_id = -889901
+        await prod_db.add_monitored_chat(
+            chat_id=chat_id, chat_title='Dual reader group', username='',
+            link_type='group', monitored_by='JOINER')
+        await prod_db.update_monitored_chat(
+            chat_id, reader_phones=json.dumps(['JOINER', 'DUAL']),
+            primary_reader='JOINER', monitored_by='JOINER')
+        await registry.load_from_db()
+        ready = {'DUAL', 'JOINER'}
+        registry.bind_ready_phones(ready)
+        registry.update_phone_status('DUAL', True)
+        registry.update_phone_status('JOINER', True)
+        record('DUAL: registry sorts and selects the dual account as monitor',
+               registry._chat_to_phones[chat_id][0] == 'DUAL'
+               and registry.get_reader(chat_id) == 'DUAL')
+        registry.release_load('DUAL')
+
+        discovered_id = -889902
+        clients = {
+            'DUAL': _DiscoveryClientFake([
+                _discovery_dialog(discovered_id, 'Dual primary group'),
+            ]),
+        }
+        await registry.discover_all_sources_background(clients)
+        chats = await prod_db.get_monitored_chats(limit=100)
+        discovered = next(c for c in chats if c['chat_id'] == discovered_id)
+        record('DUAL: discovery assigns primary_reader to the dual account',
+               discovered['primary_reader'] == 'DUAL')
+
+        # أعد بناء السجل كما يحدث بعد إعادة التشغيل، من الدور المخزن نفسه.
+        restarted = SourceRegistry(prod_db, watchers)
+        await restarted.load_from_db()
+        restarted.bind_ready_phones(ready)
+        restarted.update_phone_status('DUAL', True)
+        restarted.update_phone_status('JOINER', True)
+        record('DUAL: cold restart preserves reader eligibility and priority',
+               restarted._phone_to_role['DUAL'] == 'monitor+autoreply'
+               and restarted.get_reader(chat_id) == 'DUAL')
+
+        # upsert وهمي: لا شبكة ولا جلسة حقيقية؛ تحقق من role والجلسة الجديدة.
+        class FakeResponse:
+            def __init__(self, status, body=''):
+                self.status = status
+                self.body = body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def text(self):
+                return self.body
+
+        class FakeSession:
+            def __init__(self):
+                self.patches = []
+
+            def post(self, url, json):
+                return FakeResponse(409, 'duplicate key value')
+
+            def patch(self, url, json):
+                self.patches.append(dict(json))
+                return FakeResponse(204)
+
+        session = FakeSession()
+        db.supabase_url = 'https://supabase.invalid'
+        db.supabase_key = 'fake-test-key'
+        existing_role = {'value': 'monitor'}
+
+        async def get_session():
+            return session
+
+        async def get_watcher(phone):
+            return {'phone': phone, 'role': existing_role['value']}
+
+        db._get_supabase_session = get_session
+        db._supabase_get_watcher = get_watcher
+        await db._supabase_add_watcher(
+            'DUAL', 'Dual account', 'fake-new-session', 'autoreply')
+        existing_role['value'] = 'autoreply'
+        await db._supabase_add_watcher(
+            'DUAL', 'Dual account', 'fake-new-session-2', 'monitor')
+        record('DUAL: duplicate upsert merges roles and updates the same session',
+               [p['role'] for p in session.patches] == [
+                   'monitor+autoreply', 'monitor+autoreply']
+               and [p['session_string'] for p in session.patches] == [
+                   'fake-new-session', 'fake-new-session-2'])
+
+        # حماية منع الانضمام يجب أن ترى صلاحية monitor داخل الدور المركّب.
+        monitor = object.__new__(bot.Monitor)
+        monitor.db = db
+        existing_role['value'] = 'monitor+autoreply'
+        joined, reason, members = await monitor._join_group_safe(
+            _DiscoveryClientFake([]),
+            {'raw': 'https://t.me/example', 'link_type': 'telegram'},
+            'DUAL')
+        record('DUAL: monitor+autoreply remains explicitly blocked from joining',
+               joined is False and reason == 'MONITOR_NO_JOIN' and members is None)
+    except Exception as e:
+        record('DUAL: dual-role contract exception', False, str(e))
+
+
 # === Main runner ===
 
 async def main():
@@ -1721,6 +1866,7 @@ async def main():
     # READY-bound discovery and overlap regressions
     await test_Z_ready_discovery_merges_old_and_new_readers()
     await test_ZZ_discovery_lock_skips_overlap()
+    await test_dual_watcher_monitor_and_autoreply()
 
     # [infra] close all aiosqlite connections before the loop tears down
     await close_all_test_dbs()

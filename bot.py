@@ -56,7 +56,10 @@ from link_system import (
 )
 
 # Source Registry + Polling Scheduler + Message Claim (unified dedup layer)
-from source_registry import SourceRegistry, PollingScheduler, MessageClaim
+from source_registry import (
+    SourceRegistry, PollingScheduler, MessageClaim,
+    watcher_has_role, merge_watcher_roles,
+)
 
 # Request Filter v4.0 — مسار مستقل لاكتشاف طلبات العملاء الحقيقية وإرسالها
 # لقناة الطلبات (REQUESTS_TARGET_CHANNEL). مستقل تمامًا عن مسار استخراج
@@ -1530,7 +1533,7 @@ class DatabaseManager:
             logging.error(f"Supabase insert exception: {e}")
 
     async def _supabase_add_watcher(self, phone, display_name, session_string, role='monitor'):
-        """إرسال الحساب إلى Supabase — يتضمن role"""
+        """إرسال الحساب إلى Supabase، مع دمج المراقبة والرد عند تكرار الرقم."""
         if not self.supabase_url or not self.supabase_key:
             return
         try:
@@ -1540,18 +1543,33 @@ class DatabaseManager:
                 "display_name": display_name,
                 "session_string": session_string,
                 "is_active": True,
-                "role": role  # ← أضفنا role
+                "role": role,
             }
             # محاولة إدراج
             async with session.post(f"{self.supabase_url}/rest/v1/watchers", json=data) as resp:
                 if resp.status not in (200, 201):
                     text = await resp.text()
                     if "duplicate" in text.lower():
-                        # تحديث الموجود (upsert semantics) — يتضمن role
+                        # الرقم موجود: أضف الصلاحية الجديدة إلى السابقة بدل محوها.
+                        # إن تعذرت قراءة الدور الحالي لا نرسل role أصلًا؛ تحديث
+                        # الجلسة يبقى ممكنًا دون مخاطرة بإسقاط صلاحية المراقبة.
+                        existing = await self._supabase_get_watcher(phone)
+                        patch_data = {
+                            "display_name": display_name,
+                            "session_string": session_string,
+                            "is_active": True,
+                        }
+                        if existing:
+                            patch_data["role"] = merge_watcher_roles(
+                                existing.get('role', 'monitor'), role)
+                        else:
+                            logging.warning(
+                                "[SUPABASE] Existing watcher role unavailable; "
+                                "preserving the stored role during session update")
                         safe_phone = url_quote(phone, safe='')
                         async with session.patch(
                             f"{self.supabase_url}/rest/v1/watchers?phone=eq.{safe_phone}",
-                            json={"display_name": display_name, "session_string": session_string, "is_active": True, "role": role}
+                            json=patch_data
                         ):
                             pass
         except Exception as e:
@@ -1977,9 +1995,12 @@ class DatabaseManager:
         return True
 
     async def get_watchers_by_role(self, role: str) -> List[Dict]:
-        """جلب الحسابات حسب الدور — من Supabase فقط"""
+        """جلب الحسابات حسب الصلاحية، بما فيها monitor+autoreply."""
         all_watchers = await self.get_active_watchers()
-        filtered = [w for w in all_watchers if w.get('role') == role]
+        filtered = [
+            w for w in all_watchers
+            if watcher_has_role(w.get('role', 'monitor'), role)
+        ]
         for w in filtered:
             w.setdefault('daily_joins_count', 0)
             w.setdefault('last_join_timestamp', None)
@@ -4311,7 +4332,7 @@ class ChannelGate:
             uid = int(sender_id)
         except (TypeError, ValueError):
             return
-        if role not in self.accept_roles:
+        if not any(watcher_has_role(role, accepted) for accepted in self.accept_roles):
             try:
                 await self.monitor.bot_client.send_message(uid,
                     f"✅ تم تسجيل حسابك بنجاح.\n"
@@ -6394,12 +6415,12 @@ class Monitor:
                 try:
                     total = await self.db.count_requests()
                     watchers = await self.db.get_active_watchers()
-                    monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-                    joiners = [w for w in watchers if w.get('role') == 'joiner']
-                    backups = [w for w in watchers if w.get('role') == 'backup']
+                    monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                    joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
+                    backups = [w for w in watchers if watcher_has_role(w.get('role'), 'backup')]
                     # [AUTOREPLY-READY v4.5.16] إظهار حسابات الرد التلقائي
                     # في تقرير الحالة الرئيسي — كانت غير مرئية إطلاقًا.
-                    autoreplies = [w for w in watchers if w.get('role') == 'autoreply']
+                    autoreplies = [w for w in watchers if watcher_has_role(w.get('role'), 'autoreply')]
                     ar_conn = 0
                     for w in autoreplies:
                         _ac = self.user_clients.get(w['phone'])
@@ -6522,8 +6543,8 @@ class Monitor:
                 # === إحصائيات تفصيلية ===
                 try:
                     watchers = await self.db.get_active_watchers()
-                    monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-                    joiners = [w for w in watchers if w.get('role') == 'joiner']
+                    monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                    joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
 
                     total_links = await self.db.count_requests()
                     queue_sz = await self.prod_db.get_queue_size() if hasattr(self, 'prod_db') else 0
@@ -16130,8 +16151,23 @@ class Monitor:
                     del self._login_sessions[sender_id]
                     return
 
-                # بدء user_client للمستخدم الجديد فوراً
-                watcher = {"phone": phone, "display_name": display_name, "session_string": string_session}
+                # اقرأ الدور الفعلي بعد الدمج؛ قد يكون الحساب مراقبًا وردًا معًا.
+                effective_role = role
+                try:
+                    saved_watcher = await self.db._supabase_get_watcher(phone)
+                    if saved_watcher:
+                        effective_role = saved_watcher.get('role', role)
+                except Exception:
+                    pass
+                role = effective_role
+
+                # بدء user_client للمستخدم الجديد فوراً — عميل واحد للرقم.
+                watcher = {"phone": phone, "display_name": display_name,
+                           "session_string": string_session, "role": role}
+                _registry = getattr(self, 'source_registry', None)
+                _update_role = getattr(_registry, 'update_phone_role', None)
+                if callable(_update_role):
+                    _update_role(phone, role)
                 if phone not in self.user_clients:
                     self._user_tasks[phone] = asyncio.create_task(self._run_user_client(watcher))
 
@@ -16142,8 +16178,12 @@ class Monitor:
                 # [AUTOREPLY-v4.4.26] ثلاثة أدوار في رسالة النجاح
                 role_label = {'joiner': '🚀 فدائي (Joiner)',
                               'autoreply': '💬 رد تلقائي (Auto-Reply)',
+                              'monitor+autoreply': '👁️💬 مراقب + رد تلقائي',
                               'monitor': '👁️ مراقب (Monitor)'}.get(role, '👁️ مراقب (Monitor)')
-                if role == 'joiner':
+                if watcher_has_role(role, 'monitor') and watcher_has_role(role, 'autoreply'):
+                    role_desc = ("👁️💬 **حساب مراقب ورد تلقائي** — سيراقب المجموعات\n"
+                                 "ويرسل التحية الأولى من الجلسة نفسها، دون إنشاء عميل مكرر.\n\n")
+                elif role == 'joiner':
                     role_desc = (f"🚀 **حساب فدائي** — سيبدأ البوت بالانضمام التلقائي\n"
                                  f"للمجموعات المكتشفة بحدود أمان:\n"
                                  f"• 10 مجموعات/يوم\n"
@@ -16203,7 +16243,21 @@ class Monitor:
                     del self._login_sessions[sender_id]
                     return
 
-                watcher = {"phone": phone, "display_name": display_name, "session_string": string_session}
+                effective_role = role
+                try:
+                    saved_watcher = await self.db._supabase_get_watcher(phone)
+                    if saved_watcher:
+                        effective_role = saved_watcher.get('role', role)
+                except Exception:
+                    pass
+                role = effective_role
+
+                watcher = {"phone": phone, "display_name": display_name,
+                           "session_string": string_session, "role": role}
+                _registry = getattr(self, 'source_registry', None)
+                _update_role = getattr(_registry, 'update_phone_role', None)
+                if callable(_update_role):
+                    _update_role(phone, role)
                 if phone not in self.user_clients:
                     self._user_tasks[phone] = asyncio.create_task(self._run_user_client(watcher))
 
@@ -16213,8 +16267,12 @@ class Monitor:
                 # [AUTOREPLY-v4.4.26] نفس الترقية الثلاثية في مسار 2FA
                 role_label2 = {'joiner': '🚀 فدائي (Joiner)',
                                'autoreply': '💬 رد تلقائي (Auto-Reply)',
+                               'monitor+autoreply': '👁️💬 مراقب + رد تلقائي',
                                'monitor': '👁️ مراقب (Monitor)'}.get(role, '👁️ مراقب (Monitor)')
-                if role == 'joiner':
+                if watcher_has_role(role, 'monitor') and watcher_has_role(role, 'autoreply'):
+                    role_desc2 = ("👁️💬 **حساب مراقب ورد تلقائي** — يراقب المجموعات\n"
+                                  "ويرسل التحية الأولى من الجلسة نفسها.\n\n")
+                elif role == 'joiner':
                     role_desc2 = (f"🚀 **حساب فدائي** — سيبدأ البوت بالانضمام التلقائي\n"
                                   f"للمجموعات المكتشفة بحدود أمان.\n\n")
                 elif role == 'autoreply':
@@ -16767,9 +16825,9 @@ class Monitor:
                 # === تقرير حالة شامل ===
                 total = await self.db.count_requests()
                 watchers = await self.db.get_active_watchers()
-                monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-                joiners = [w for w in watchers if w.get('role') == 'joiner']
-                backups = [w for w in watchers if w.get('role') == 'backup']
+                monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
+                backups = [w for w in watchers if watcher_has_role(w.get('role'), 'backup')]
                 connected_count = self._ready_user_count()
                 disconnected = [w['phone'] for w in watchers
                                 if not self._is_user_ready(
@@ -16924,20 +16982,25 @@ class Monitor:
                         "  • monitor  — يراقب فقط (لا ينضم)\n"
                         "  • joiner   — فدائي ينضم للمجموعات\n"
                         "  • backup   — احتياطي (ينضم عند الحاجة)\n"
-                        "  • autoreply — رد تلقائي (التحية الأولى فقط)\n\n"
+                        "  • autoreply — رد تلقائي (التحية الأولى فقط)\n"
+                        "  • monitor+autoreply — مراقب ورد تلقائي من الجلسة نفسها\n\n"
                         "مثال: /set_role +967739407274 joiner\n\n"
                         "⚠️ ملاحظة: الحساب الفدائي يجب أن يكون عضواً في مجموعات مختلفة عن المراقب"
                     )
                 else:
                     target_phone = parts[1]
                     new_role = parts[2].lower().strip()
-                    if new_role not in ('monitor', 'joiner', 'backup', 'autoreply'):
-                        await reply(f"❌ دور غير صالح: {new_role}\nالأدوار: monitor / joiner / backup / autoreply")
+                    if new_role not in ('monitor', 'joiner', 'backup', 'autoreply', 'monitor+autoreply'):
+                        await reply(f"❌ دور غير صالح: {new_role}\nالأدوار: monitor / joiner / backup / autoreply / monitor+autoreply")
                     else:
                         ok = await self.db._supabase_update_watcher(target_phone, role=new_role)
                         if ok:
+                            _registry = getattr(self, 'source_registry', None)
+                            _update_role = getattr(_registry, 'update_phone_role', None)
+                            if callable(_update_role):
+                                _update_role(target_phone, new_role)
                             role_icon = {'monitor': '👁️', 'joiner': '🚀', 'backup': '🔄',
-                                         'autoreply': '💬'}.get(new_role, '❓')
+                                         'autoreply': '💬', 'monitor+autoreply': '👁️💬'}.get(new_role, '❓')
                             await reply(
                                 f"{role_icon} تم تغيير دور الحساب {target_phone} إلى: {new_role}\n"
                                 f"📦 Source: Supabase (sole source of truth)\n\n"
@@ -17037,8 +17100,8 @@ class Monitor:
                     # 1. اقرأ من Supabase
                     all_accounts = await self.db.get_active_watchers()
                     supa_count = len(all_accounts)
-                    monitors = [w for w in all_accounts if w.get('role', 'monitor') == 'monitor']
-                    joiners = [w for w in all_accounts if w.get('role') == 'joiner']
+                    monitors = [w for w in all_accounts if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+                    joiners = [w for w in all_accounts if watcher_has_role(w.get('role'), 'joiner')]
                     supa_count_int = await self.db._supabase_count_watchers()
 
                     # 2. عدد الحسابات التي تم تشغيلها فعلياً
@@ -17535,8 +17598,8 @@ class Monitor:
                         audit_lines.append(f"  Connection: ✅ OK")
                         audit_lines.append(f"  Accounts: {supa_count}")
                         watchers = await self.db.get_active_watchers()
-                        monitors = sum(1 for w in watchers if w.get('role', 'monitor') == 'monitor')
-                        joiners = sum(1 for w in watchers if w.get('role') == 'joiner')
+                        monitors = sum(1 for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor'))
+                        joiners = sum(1 for w in watchers if watcher_has_role(w.get('role'), 'joiner'))
                         audit_lines.append(f"  Monitors: {monitors}")
                         audit_lines.append(f"  Joiners: {joiners}")
                         # Schema check
@@ -17909,7 +17972,7 @@ class Monitor:
             return
         all_watchers = await self.db.get_active_watchers()
         # فلترة: monitors فقط — Joiner لا يجب أن يُمسح
-        watchers = [w for w in all_watchers if w.get('role', 'monitor') == 'monitor']
+        watchers = [w for w in all_watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
         if not watchers:
             await self._send("❌ لا يوجد مستخدمون مراقبون")  # noqa: ignore result
             return
@@ -17982,7 +18045,7 @@ class Monitor:
             + (f"\n[ACCOUNT] detail={detail}" if detail else "")
         )
         # (1) حساب joiner وأسطوله موقوف → لا DM
-        if str(role or 'monitor') == 'joiner' and not getattr(
+        if watcher_has_role(role, 'joiner') and not getattr(
                 self.config, 'joiner_fleet_alerts_enabled', False):
             logging.info(
                 f"[ACCOUNT] {account_id} terminal DM SKIPPED — joiner + "
@@ -18002,7 +18065,7 @@ class Monitor:
             return  # OWNER_ID unset — log is the only channel
         try:
             if self.bot_client and self.bot_client.is_connected():
-                _role_label = ('Monitor' if str(role or 'monitor') == 'monitor'
+                _role_label = ('Monitor' if watcher_has_role(role, 'monitor')
                                else 'Joiner')
                 # [REQUEST-NET-v4.5.9] المجموعات التي فقدت تغطيتها فعلًا:
                 # هذا الهاتف كان قارئها الوحيد ولا يوجد قارئ حي آخر —
@@ -18127,6 +18190,13 @@ class Monitor:
                     session_string = watcher.get('session_string')
                     role = watcher.get('role', 'monitor')
 
+                # الدور قد يتغير أثناء التشغيل؛ حدّث صلاحيات القارئ من السجل
+                # نفسه دون إنشاء عميل ثانٍ أو إعادة تسجيل المعالجات.
+                _registry = getattr(self, 'source_registry', None)
+                _update_role = getattr(_registry, 'update_phone_role', None)
+                if callable(_update_role):
+                    _update_role(phone, role)
+
                 client = self.user_clients.get(phone)
                 # [REQUEST-NET-v4.5.9] اكتشاف تغيّر الجلسة: الحلقة تعيد قراءة
                 # الجلسة من DB كل دورة (REQAUDIT-3) لكن العميل القدين
@@ -18230,11 +18300,11 @@ class Monitor:
                         self._terminal_dead_phones.pop(phone, None)
                     except Exception:
                         pass
-                    if role == 'monitor':
+                    if watcher_has_role(role, 'monitor'):
                         logging.info(
                             f"[ACCOUNT] {account_id} STATUS=READY\n"
                             f"[ACCOUNT] account={account_id}\n"
-                            f"[ACCOUNT] role=monitor\n"
+                            f"[ACCOUNT] role={role}\n"
                             f"[ACCOUNT] handlers=registered (request + link capture)"
                         )
                     else:
@@ -19416,7 +19486,7 @@ class Monitor:
                         # تأكد إنه مراقب مو فدائي
                         try:
                             w = await self.db._supabase_get_watcher(phone)
-                            if w and w.get('role') == 'monitor':
+                            if w and watcher_has_role(w.get('role'), 'monitor'):
                                 monitor_client = client
                                 break
                         except Exception:
@@ -19665,7 +19735,7 @@ class Monitor:
             total_joined = 0
             for w in (watchers or []):
                 phone = w['phone']
-                if w.get('role', 'monitor') != 'monitor':
+                if not watcher_has_role(w.get('role', 'monitor'), 'monitor'):
                     continue  # الفدائيون لهم نظامهم الخاص
                 client = self.user_clients.get(phone)
                 if not client or not client.is_connected():
@@ -19859,7 +19929,7 @@ class Monitor:
             monitor_phone = None
             for phone, client in self.user_clients.items():
                 w = await self.db._supabase_get_watcher(phone)
-                if w and w.get('role') == 'monitor' and client and client.is_connected():
+                if w and watcher_has_role(w.get('role'), 'monitor') and client and client.is_connected():
                     monitor_client = client
                     monitor_phone = phone
                     break
@@ -20676,7 +20746,7 @@ class Monitor:
         # === EXPLICIT MONITOR PROTECTION ===
         w = await self.db._supabase_get_watcher(phone)
         role = w.get('role', 'monitor') if w else 'monitor'
-        if role == 'monitor':
+        if watcher_has_role(role, 'monitor'):
             logging.error(f"[JOIN] BLOCKED: {phone} is monitor — join_permission=false")
             return False, "MONITOR_NO_JOIN", None
 
@@ -20926,8 +20996,8 @@ class Monitor:
         await asyncio.sleep(3)
         # بدء كل المستخدمين المراقبين
         watchers = await self.db.get_active_watchers()
-        monitors = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
-        joiners = [w for w in watchers if w.get('role') == 'joiner']
+        monitors = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+        joiners = [w for w in watchers if watcher_has_role(w.get('role'), 'joiner')]
         logging.info(f"Starting {len(watchers)} accounts ({len(monitors)} monitors, {len(joiners)} joiners)")
         for w in watchers:
             role = w.get('role', 'monitor')
@@ -20985,7 +21055,7 @@ class Monitor:
         # previously dead code (defined, never called); this wires it in.
         # Gated on STARTUP_SCAN_DAYS env so the operator opts in (default: off).
         if self.config.startup_scan_days is not None:
-            _monitors_for_scan = [w for w in watchers if w.get('role', 'monitor') == 'monitor']
+            _monitors_for_scan = [w for w in watchers if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
             logging.info(
                 f"[STARTUP-SCAN] scheduling history scan for {len(_monitors_for_scan)} "
                 f"monitors ({self.config.startup_scan_days} days each)"
@@ -23658,9 +23728,9 @@ async def api_deploy_check_handler(request):
         watchers = await db.get_active_watchers() if hasattr(db, 'get_active_watchers') else []
         for w in watchers:
             role = w.get('role', 'monitor') if isinstance(w, dict) else getattr(w, 'role', 'monitor')
-            if role == 'joiner':
+            if watcher_has_role(role, 'joiner'):
                 active_joiners += 1
-            else:
+            elif watcher_has_role(role, 'monitor'):
                 active_monitors += 1
     except Exception:
         pass
@@ -24809,8 +24879,8 @@ async def main():
     logging.info("━" * 60)
     try:
         all_accounts = await db.get_active_watchers()
-        monitors = [w for w in all_accounts if w.get('role', 'monitor') == 'monitor']
-        joiners = [w for w in all_accounts if w.get('role') == 'joiner']
+        monitors = [w for w in all_accounts if watcher_has_role(w.get('role', 'monitor'), 'monitor')]
+        joiners = [w for w in all_accounts if watcher_has_role(w.get('role'), 'joiner')]
         supa_count_rest = await db._supabase_count_watchers()
         sqlite_tables = await db._sqlite_list_tables()
         has_watchers_table = 'watchers' in sqlite_tables
