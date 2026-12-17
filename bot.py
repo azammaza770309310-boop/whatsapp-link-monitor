@@ -21834,9 +21834,15 @@ async def api_polling_status_handler(request):
                         _reads[_p] = _reads.get(_p, 0) + 1
                 _all_phones = set(_reads) | set(_ph2)
                 for _p in sorted(_all_phones):
+                    # آخر رقمين قد يتطابقان بين حسابين، فيصبح اتصالهما
+                    # غير قابل للتمييز في الداشبورد. طول الرقم + آخر 4
+                    # أرقام يحسمان المطابقة دون كشف الرقم الكامل.
+                    _pdigits = re.sub(r'\D', '', str(_p))
                     _fleet_phones.append({
                         'account_id': monitor._account_log_id(_p),
                         'phone': _redact_phone(_p),
+                        'phone_digits': len(_pdigits),
+                        'phone_tail4': _pdigits[-4:] if len(_pdigits) >= 4 else '',
                         'role': _roles2.get(_p, 'monitor'),
                         'connected': _reg2.is_phone_healthy(_p),
                         'reads_chats': _reads.get(_p, 0),
